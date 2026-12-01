@@ -100,7 +100,8 @@ or Wayland session with OpenGL; the terminal UI needs only a terminal.
 File dialogs use the XDG Desktop Portal, or `zenity` when no portal is running. Where neither is
 available (for example a stock WSL2 install), Open / Save As / overlay dialogs use a built-in
 picker instead: type a path with live autocomplete (Tab completes, Up/Down choose, Enter opens).
-Install `zenity` (`sudo apt install zenity`) to get the system dialog, or set
+Install `zenity` with your distribution's package manager (for example `apt install zenity`,
+`dnf install zenity` or `pacman -S zenity`) to get the system dialog, or set
 `REXEDITOR_BUILTIN_FILE_PICKER=1` to always use the built-in one.
 
 ### Terminal-only build
@@ -115,6 +116,64 @@ cargo build --release -p rex-gui --no-default-features --features tui
 
 This binary starts the terminal UI directly. The Cargo features are `gui` and `tui`, both on by
 default; `--no-default-features --features gui` builds the GUI alone.
+
+### Offline / air-gapped build
+
+To build on a machine with no internet access, download ("vendor") every dependency on a connected
+machine, copy the repository across, and build with `--frozen`. This works on any Linux
+distribution (and on Windows and macOS).
+
+1. **On a machine with internet access**, check out the same commit you will build and vendor the
+   dependencies. This downloads every crate in `Cargo.lock` for all platforms (about 670 MB) into
+   `vendor/`:
+
+   ```bash
+   git clone https://github.com/dylannandlall/rexeditor.git
+   cd rexeditor
+   cargo vendor --locked vendor
+   ```
+
+2. **Copy the whole `rexeditor` folder**, including `vendor/`, to the offline machine (for
+   example `tar czf rexeditor-offline.tar.gz rexeditor` and a USB drive).
+
+3. **Make sure Rust 1.85 or newer is installed on the offline machine** (`cargo --version`). If
+   your distribution's packaged Rust is older, use a standalone installer from
+   [Rust's other installation methods](https://forge.rust-lang.org/infra/other-installation-methods.html)
+   page ("Standalone installers"), which installs without a network connection. With rustup, run
+   `rustup show` first: rustup tries to download a toolchain that isn't installed yet.
+
+4. **Build without network access**, telling Cargo to use `vendor/` instead of crates.io:
+
+   ```bash
+   cd rexeditor
+   cargo build --release --frozen \
+     --config 'source.crates-io.replace-with="vendored-sources"' \
+     --config 'source.vendored-sources.directory="vendor"'
+   ```
+
+   Add `-p rex-gui --no-default-features --features tui` for the terminal-only build. `--frozen`
+   guarantees Cargo never touches the network and fails instead of changing `Cargo.lock`.
+
+   To avoid repeating the `--config` flags, you can add the same settings to the **repository's**
+   `.cargo/config.toml` (below the lines already there) and run `cargo build --release --frozen`:
+
+   ```toml
+   [source.crates-io]
+   replace-with = "vendored-sources"
+
+   [source.vendored-sources]
+   directory = "vendor"
+   ```
+
+   Don't put this block in `~/.cargo/config.toml` with `directory = "vendor"`. Relative paths there
+   are resolved from your home folder (`~/vendor`), which fails with *"failed to get `memchr` as a
+   dependency of package `rex-core`"*. Use an absolute path if it must go there. Don't commit
+   the `.cargo/config.toml` change, or online builds without a `vendor/` folder will break
+   (`vendor/` itself is already in `.gitignore`).
+
+Run `cargo vendor --locked vendor` again on the connected machine whenever `Cargo.lock` changes
+(for example after pulling new commits), and copy the new `vendor/` across. Mismatched vendor
+folders fail with checksum or "no matching package" errors.
 
 ### Windows notes
 

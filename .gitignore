@@ -1,2 +1,4 @@
 /target/
 *.old.exe
+# Dependencies downloaded for offline builds (`cargo vendor`)
+/vendor/
