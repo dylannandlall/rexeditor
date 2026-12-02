@@ -517,6 +517,7 @@ impl App {
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) {
+        let key = normalize_backspace(key);
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         if !(matches!(key.code, KeyCode::Char('q')) || (ctrl && key.code == KeyCode::Char('q'))) {
             self.quit_armed = false;
@@ -1261,6 +1262,17 @@ impl App {
     }
 }
 
+/// Many terminals send Backspace as `^H` (e.g. PuTTY, some VM consoles, or `stty erase ^H`),
+/// which crossterm reports as Ctrl+H rather than Backspace. The TUI doesn't use Ctrl+H for
+/// anything else, so treat it as Backspace everywhere.
+fn normalize_backspace(key: KeyEvent) -> KeyEvent {
+    if key.code == KeyCode::Char('h') && key.modifiers == KeyModifiers::CONTROL {
+        KeyEvent::new_with_kind(KeyCode::Backspace, KeyModifiers::NONE, key.kind)
+    } else {
+        key
+    }
+}
+
 /// Writes text to the system clipboard through the terminal (OSC 52). Works over SSH
 /// in terminals that support it (most modern ones, tmux with `set-clipboard on`).
 fn copy_to_terminal_clipboard(text: &str) {
@@ -1683,6 +1695,25 @@ mod tests {
         let doc = &app.tab().unwrap().doc;
         assert_eq!(doc.buffer.read_range(0, 3), vec![0xC0, 0xFF, 0xEE]);
         assert!(doc.cursor_at_end());
+    }
+
+    #[test]
+    fn ctrl_h_works_as_backspace_in_prompts_and_edit_mode() {
+        let ctrl_h = KeyEvent::new(KeyCode::Char('h'), KeyModifiers::CONTROL);
+        let mut app = app_with(vec![0x11, 0x22, 0x33]);
+        type_str(&mut app, "o");
+        type_str(&mut app, "/tmp/abcd");
+        app.handle_key(ctrl_h);
+        app.handle_key(ctrl_h);
+        assert_eq!(app.prompt.as_ref().unwrap().input.text, "/tmp/ab");
+        app.handle_key(key(KeyCode::Backspace));
+        assert_eq!(app.prompt.as_ref().unwrap().input.text, "/tmp/a", "DEL still works");
+        app.handle_key(key(KeyCode::Esc));
+
+        // Edit mode: deletes the selected byte, same as Backspace.
+        type_str(&mut app, "i");
+        app.handle_key(ctrl_h);
+        assert_eq!(app.tab().unwrap().doc.buffer.read_range(0, 2), vec![0x22, 0x33]);
     }
 
     #[test]
