@@ -107,6 +107,9 @@ Install `zenity` with your distribution's package manager (for example `apt inst
 `dnf install zenity` or `pacman -S zenity`) to get the system dialog, or set
 `REXEDITOR_BUILTIN_FILE_PICKER=1` to always use the built-in one.
 
+The Open dialog starts in the folder of the last file you opened (with that file preselected in
+the system dialog). This is remembered across runs in `~/.local/share/rexedit/gui-state.json`.
+
 ### Terminal-only build
 
 To build without any GUI dependencies (eframe, winit, OpenGL, X11/Wayland), for example for a
