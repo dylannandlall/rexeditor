@@ -96,7 +96,8 @@ rexeditor/
   - Discovers executable scripts in `.rexedit-plugins` / `~/.config/rexedit/plugins` (supporting `.exe`, `.bat`, `.cmd`, `.ps1`, and `.py` on Windows, and `chmod +x` files on Linux/Unix) and runs them on a background thread with a 1500 ms timeout when `r` is pressed.
 
 ### ✅ Post-Milestone 4 User Polish & Bugfixes (Current Version)
-1. **`'i'` Keybind Cycles Edit Modes:** Pressing `i` (or clicking the mode badge in the viewport header) cycles `View Mode -> Edit (Overwrite) -> Edit (Insert) -> View Mode` ([`Document::cycle_edit_mode`](file:///c:/Users/dylan/Code/rexeditor/crates/rex-core/src/document.rs#L483-L502)).
+1. **`'i'` Keybind Switches Edit Modes:** Pressing `i` (or clicking the mode badge in the viewport header) enters Overwrite from View mode, then switches `Overwrite <-> Insert`; it never returns to View mode (Esc does). Mode changes go through `Document::set_edit_mode` / `cycle_edit_mode` / `toggle_insert_key`, which clamp the cursor for the new mode.
+   - **End-of-file insert position:** in Insert mode the cursor may sit at `buffer.len()` (one past the last byte; `Document::max_cursor`, `end_slot_active`, `cursor_at_end`), drawn as a dim `__` cell and given its own row when the file length is a multiple of bytes-per-row (or the file is empty). New bytes go at the cursor ("insert before"), so typing there appends. Leaving Insert mode moves the cursor back onto the last byte. This replaced the old hidden `insert_at_end` flag.
 2. **Search Dock Toggle, Positioning & Hint Fit:**
    - Pressing `Ctrl+F` toggles the Search dock open and closed (even when the search `TextEdit` is focused), and added a `×` close button on the right of the Search dock.
    - Positioned the Search dock **above** the Python console tab in the bottom panel stack.
@@ -175,8 +176,9 @@ rexeditor/
 | `Ctrl + C` / `Ctrl + Alt + C` / `Ctrl + Shift + C` | Copy selection as Hex (`A1B2C3`) / spaced Hex (`A1 B2 C3`) / ASCII |
 | `Ctrl + V` / `Ctrl + Shift + V` | Paste clipboard as Hex / ASCII |
 | `Ctrl + Z` / `Ctrl + Y` | Undo / Redo byte edit |
-| `i` | Cycle edit mode: `View -> Edit (Overwrite) -> Edit (Insert) -> View` |
-| `Insert` / `Esc` | Toggle Overwrite/Insert / Return to View Mode |
+| `i` | Enter Overwrite from View mode; then switch `Overwrite <-> Insert` (never back to View) |
+| `Insert` / `Esc` | Enter Insert or toggle Overwrite/Insert / Return to View Mode |
+| `End` (Insert mode) | Move the cursor past the last byte to append bytes |
 | `Tab` | Switch active editing column between Hex and ASCII |
 | `e` | Toggle Entropy & Byte Histogram dock (in View Mode) |
 | `a` | Add Overlay Field for current selection (in View Mode) |

@@ -21,7 +21,7 @@ use ratatui::crossterm::execute;
 use ratatui::layout::{Position, Rect};
 use rex_core::search::{self, SearchMessage, SearchWorker};
 use rex_core::{
-    CopyFormat, Document, EditKind, Endianness, Field, FieldColor, SearchMatch, Selection,
+    CopyFormat, Document, Endianness, Field, FieldColor, SearchMatch, Selection,
     cycle_field_background,
 };
 
@@ -654,8 +654,8 @@ impl App {
             }
             KeyCode::End if ctrl => {
                 tab.doc.commit_pending_edit();
-                tab.doc
-                    .select_offset(tab.doc.buffer.len().saturating_sub(1), extend);
+                // Clamped to the last byte, or the end-of-file position in Insert mode.
+                tab.doc.select_offset(tab.doc.buffer.len(), extend);
             }
             KeyCode::Home => {
                 let cur = tab.doc.selection.map_or(0, |s| s.cursor);
@@ -672,20 +672,10 @@ impl App {
                 tab.doc.commit_pending_edit();
                 tab.column = tab.column.toggle();
             }
-            KeyCode::Insert => {
-                tab.doc.commit_pending_edit();
-                if tab.doc.edit_mode {
-                    tab.doc.edit_kind = tab.doc.edit_kind.toggle();
-                } else {
-                    tab.doc.edit_mode = true;
-                    tab.doc.edit_kind = EditKind::Insert;
-                }
-            }
+            KeyCode::Insert => tab.doc.toggle_insert_key(),
             KeyCode::Esc => {
                 if tab.doc.edit_mode {
-                    tab.doc.commit_pending_edit();
-                    tab.doc.edit_mode = false;
-                    tab.doc.status = "View Mode".into();
+                    tab.doc.set_edit_mode(None);
                 } else if self.visual {
                     self.visual = false;
                     tab.doc.status = "Visual selection off".into();
@@ -729,9 +719,7 @@ impl App {
             'k' => tab.doc.move_cursor(-bpr, visual),
             'j' => tab.doc.move_cursor(bpr, visual),
             'g' => tab.doc.select_offset(0, visual),
-            'G' => tab
-                .doc
-                .select_offset(tab.doc.buffer.len().saturating_sub(1), visual),
+            'G' => tab.doc.select_offset(tab.doc.buffer.len(), visual),
             'i' => tab.doc.cycle_edit_mode(),
             'n' => tab.step_match(true),
             'N' => tab.step_match(false),
@@ -1126,7 +1114,8 @@ impl App {
         let geo = self.hex_geo;
         let tab = self.tab()?;
         let doc = &tab.doc;
-        if doc.buffer.is_empty() || geo.area.height == 0 {
+        let max_cursor = doc.max_cursor()?;
+        if geo.area.height == 0 {
             return None;
         }
         let rel_x = pos.x.saturating_sub(geo.area.x);
@@ -1139,13 +1128,13 @@ impl App {
         let y = pos.y.clamp(geo.area.y, max_y);
         let row = doc.scroll + (y - geo.area.y) as usize;
         if row >= doc.row_count() {
-            return clamp.then(|| doc.buffer.len() - 1);
+            return clamp.then_some(max_cursor);
         }
         let offset = match doc.display_row(row) {
             rex_core::DisplayRow::Bytes { offset } => offset + col,
             rex_core::DisplayRow::Repeated { start, .. } => start,
         };
-        Some(offset.min(doc.buffer.len() - 1))
+        Some(offset.min(max_cursor))
     }
 
     fn click_field_list(&mut self, pos: Position) {
@@ -1649,6 +1638,51 @@ mod tests {
         assert_eq!(prompt.input.text, format!("{base}alp"));
         assert_eq!(prompt.candidates.len(), 2, "second stop lists options");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn i_switches_overwrite_insert_and_esc_returns_to_view() {
+        let mut app = app_with(vec![0; 8]);
+        let mode = |app: &App| {
+            let d = &app.tab().unwrap().doc;
+            (d.edit_mode, d.edit_kind)
+        };
+        type_str(&mut app, "i");
+        assert_eq!(mode(&app), (true, rex_core::EditKind::Overwrite));
+        type_str(&mut app, "i");
+        assert_eq!(mode(&app), (true, rex_core::EditKind::Insert));
+        type_str(&mut app, "i");
+        assert_eq!(mode(&app), (true, rex_core::EditKind::Overwrite), "never back to View");
+        app.handle_key(key(KeyCode::Esc));
+        assert!(!mode(&app).0);
+    }
+
+    #[test]
+    fn insert_mode_appends_after_the_last_byte() {
+        let mut app = app_with(vec![0x11, 0x22]);
+        type_str(&mut app, "ii");
+        app.handle_key(KeyEvent::new(KeyCode::End, KeyModifiers::CONTROL));
+        assert_eq!(app.tab().unwrap().doc.selection.unwrap().cursor, 2, "end-of-file position");
+        type_str(&mut app, "aabb");
+        let doc = &app.tab().unwrap().doc;
+        assert_eq!(doc.buffer.read_range(0, 4), vec![0x11, 0x22, 0xAA, 0xBB]);
+        app.handle_key(key(KeyCode::Esc));
+        assert_eq!(app.tab().unwrap().doc.selection.unwrap().cursor, 3, "back on the last byte");
+    }
+
+    #[test]
+    fn empty_file_can_be_filled_from_the_tui() {
+        let mut app = app_with(Vec::new());
+        type_str(&mut app, "ii");
+        app.prepare_frame(Rect::new(0, 0, 120, 30));
+        // The end-of-file cell is clickable.
+        let (x, y) = byte_at(&app, 0, 0);
+        app.handle_event(mouse(MouseEventKind::Down(MouseButton::Left), x, y));
+        app.handle_event(mouse(MouseEventKind::Up(MouseButton::Left), x, y));
+        type_str(&mut app, "c0ffee");
+        let doc = &app.tab().unwrap().doc;
+        assert_eq!(doc.buffer.read_range(0, 3), vec![0xC0, 0xFF, 0xEE]);
+        assert!(doc.cursor_at_end());
     }
 
     #[test]

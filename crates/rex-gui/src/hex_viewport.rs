@@ -22,6 +22,8 @@ const SEARCH_BG: Color32 = Color32::from_rgb(110, 90, 20);
 const DIFF_BG: Color32 = Color32::from_rgb(120, 28, 28);
 const CURSOR_OUTLINE: Color32 = Color32::from_rgb(255, 210, 80);
 const CURSOR_OUTLINE_DIM: Color32 = Color32::from_rgb(150, 150, 150);
+/// Placeholder text for the end-of-file insert position.
+const END_SLOT_FG: Color32 = Color32::from_rgb(90, 96, 110);
 const OFFSET_FG: Color32 = Color32::from_rgb(120, 130, 150);
 const HEADER_FG: Color32 = Color32::from_rgb(140, 150, 170);
 
@@ -235,7 +237,7 @@ pub fn render_hex_viewport(
                 )
                 .fill(color),
             )
-            .on_hover_text("Click or press 'i' to cycle View / Overwrite / Insert mode")
+            .on_hover_text("Click or press 'i' to switch Overwrite / Insert mode; Esc returns to View mode")
             .clicked()
         {
             doc.cycle_edit_mode();
@@ -421,6 +423,12 @@ pub fn render_hex_viewport(
                         }
 
                         let cursor = doc.selection.as_ref().map(|s| s.cursor);
+                        // In Insert mode the column after the last byte is the end-of-file
+                        // insert position, where new bytes are appended.
+                        let end_slot = (doc.end_slot_active()
+                            && offset + count == doc.buffer.len()
+                            && count < bpr)
+                            .then_some(count);
                         for i in 0..count {
                             let abs = offset + i;
                             let byte = row_buf[i];
@@ -556,6 +564,50 @@ pub fn render_hex_viewport(
                             }
                         }
 
+                        if let Some(i) = end_slot {
+                            let end = offset + i;
+                            let hex_rect = Rect::from_min_size(
+                                Pos2::new(lay.hex_x(i) - 0.5 * char_w, rect.top()),
+                                Vec2::new(3.0 * char_w, row_height),
+                            );
+                            let ascii_rect = Rect::from_min_size(
+                                Pos2::new(lay.ascii_x(i), rect.top()),
+                                Vec2::new(char_w, row_height),
+                            );
+                            let (label, color) = match pending_insert.filter(|(p, _)| *p == end) {
+                                Some((_, hi)) if uppercase => (format!("{hi:X}_"), CURSOR_OUTLINE),
+                                Some((_, hi)) => (format!("{hi:x}_"), CURSOR_OUTLINE),
+                                None => ("__".to_owned(), END_SLOT_FG),
+                            };
+                            painter.text(
+                                Pos2::new(lay.hex_x(i), ty),
+                                Align2::LEFT_TOP,
+                                label,
+                                font.clone(),
+                                color,
+                            );
+                            if cursor == Some(end) {
+                                let (h, a) = match active_column {
+                                    EditColumn::Hex => (CURSOR_OUTLINE, CURSOR_OUTLINE_DIM),
+                                    EditColumn::Ascii => (CURSOR_OUTLINE_DIM, CURSOR_OUTLINE),
+                                };
+                                painter.rect_stroke(
+                                    hex_rect,
+                                    0.0,
+                                    Stroke::new(1.2_f32, h),
+                                    egui::StrokeKind::Inside,
+                                );
+                                if show_ascii {
+                                    painter.rect_stroke(
+                                        ascii_rect,
+                                        0.0,
+                                        Stroke::new(1.2_f32, a),
+                                        egui::StrokeKind::Inside,
+                                    );
+                                }
+                            }
+                        }
+
                         // ---- Hover tooltip for overlay fields ----
                         if resp.hovered()
                             && doc.settings.show_overlays
@@ -609,7 +661,7 @@ pub fn render_hex_viewport(
                             }
                             if let Some(pos) = pointer
                                 && let Some((col, area)) = lay.hit_test(pos.x)
-                                && col < count
+                                && (col < count || end_slot == Some(col))
                             {
                                 let clicked = offset + col;
                                 if doc.edit_mode {
@@ -714,7 +766,10 @@ fn update_drag_selection(
     let Some(pos) = pointer else {
         return;
     };
-    if total_rows == 0 || doc.buffer.is_empty() {
+    let Some(max_cursor) = doc.max_cursor() else {
+        return;
+    };
+    if total_rows == 0 {
         return;
     }
 
@@ -753,7 +808,7 @@ fn update_drag_selection(
         DisplayRow::Bytes { offset } => offset + col,
         DisplayRow::Repeated { start, .. } => start,
     };
-    let target = target.min(doc.buffer.len() - 1);
+    let target = target.min(max_cursor);
     if let Some(sel) = &mut doc.selection
         && sel.cursor != target
     {
@@ -918,6 +973,53 @@ mod tests {
             draw(&mut h, &mut doc, &mut column);
         }
         assert_eq!(doc.scroll, after_release);
+    }
+
+    #[test]
+    fn insert_mode_shows_and_selects_the_end_of_file_position() {
+        let mut doc = Document::from_bytes("t.bin".into(), vec![0x41; 3]);
+        doc.select_offset(0, false);
+        let mut column = EditColumn::Hex;
+        let mut h = Harness::new(900.0, 400.0);
+        draw(&mut h, &mut doc, &mut column);
+        let out = draw(&mut h, &mut doc, &mut column);
+        assert!(find_text(&out, "__").is_none(), "hidden outside Insert mode");
+
+        doc.set_edit_mode(Some(rex_core::EditKind::Insert));
+        draw(&mut h, &mut doc, &mut column);
+        let out = draw(&mut h, &mut doc, &mut column);
+        let slot = find_text(&out, "__").expect("end-of-file cell drawn");
+        let expected = byte_pos(&out, "00000000", 3);
+        assert!(
+            (slot.left()..=slot.right()).contains(&expected.x)
+                && (slot.top()..=slot.bottom()).contains(&expected.y),
+            "end cell sits right after the last byte on row 0"
+        );
+
+        h.press(slot.center());
+        draw(&mut h, &mut doc, &mut column);
+        h.release(slot.center());
+        draw(&mut h, &mut doc, &mut column);
+        assert_eq!(doc.selection.unwrap().cursor, 3, "clicking the cell moves the cursor there");
+        doc.edit_nibble(0xB);
+        let out = draw(&mut h, &mut doc, &mut column);
+        assert!(find_text(&out, "B_").is_some(), "pending digit shown in the end cell");
+        doc.edit_nibble(0xC);
+        assert_eq!(doc.buffer.read_range(0, 4), vec![0x41, 0x41, 0x41, 0xBC]);
+    }
+
+    #[test]
+    fn empty_file_shows_an_end_cell_in_insert_mode() {
+        let mut doc = Document::from_bytes("t.bin".into(), Vec::new());
+        doc.set_edit_mode(Some(rex_core::EditKind::Insert));
+        let mut column = EditColumn::Hex;
+        let mut h = Harness::new(900.0, 400.0);
+        draw(&mut h, &mut doc, &mut column);
+        let out = draw(&mut h, &mut doc, &mut column);
+        assert!(find_text(&out, "__").is_some());
+        doc.edit_nibble(0x7);
+        doc.edit_nibble(0xF);
+        assert_eq!(doc.buffer.read_range(0, 1), vec![0x7F]);
     }
 
     #[test]

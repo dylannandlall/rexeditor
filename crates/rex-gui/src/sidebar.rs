@@ -206,6 +206,14 @@ pub fn render_inspector_panel(
         ui.selectable_value(&mut state.endianness, Endianness::Big, "Big Endian");
     });
     ui.separator();
+    if doc.cursor_at_end() && doc.selection.is_some_and(|s| s.anchor == s.cursor) {
+        ui.weak(format!(
+            "Cursor is at the end of the file (0x{:X}), after the last byte. Typing in Insert \
+             mode appends bytes here.",
+            doc.buffer.len()
+        ));
+        return;
+    }
 
     egui::ScrollArea::vertical()
         .id_salt("inspector_scroll")
