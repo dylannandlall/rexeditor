@@ -471,6 +471,27 @@ fn render_hex(frame: &mut Frame, app: &App, tab: &Tab, layout: &FrameLayout) {
                     };
                     ascii.push(Span::styled(ch.to_string(), ascii_style));
                 }
+                // Insert mode: the cell after the last byte is the end-of-file position,
+                // where new bytes are appended.
+                if doc.end_slot_active() && offset + count == doc.buffer.len() && count < bpr {
+                    let end = offset + count;
+                    let on_end = cursor == Some(end);
+                    let cursor_style = Style::new().add_modifier(Modifier::REVERSED | Modifier::BOLD);
+                    let dim = Style::new().fg(Color::DarkGray);
+                    let (hex_style, ascii_style) = match (on_end, tab.column) {
+                        (true, Column::Hex) => (cursor_style, dim.add_modifier(Modifier::UNDERLINED)),
+                        (true, Column::Ascii) => (dim.add_modifier(Modifier::UNDERLINED), cursor_style),
+                        (false, _) => (dim, dim),
+                    };
+                    let label = match pending {
+                        Some((p, hi)) if p == end => {
+                            if upper { format!("{hi:X}_") } else { format!("{hi:x}_") }
+                        }
+                        _ => "__".to_string(),
+                    };
+                    spans.push(Span::styled(label, hex_style));
+                    ascii.push(Span::styled("_", ascii_style));
+                }
                 // Pad short final rows so the ASCII column stays aligned.
                 let used: u16 = spans.iter().map(|s| s.width() as u16).sum();
                 let ax = HexGeometry::ascii_x(geo.off_w, bpr, 0);
@@ -583,6 +604,7 @@ fn render_panel(frame: &mut Frame, app: &App, tab: &Tab, area: Rect) -> super::F
 
     let label_w = 10usize;
     let value_w = (area.width as usize).saturating_sub(label_w + 3);
+    let at_end = doc.cursor_at_end() && doc.selection.is_some_and(|s| s.anchor == s.cursor);
 
     let mut rows: Vec<(&str, String)> = vec![
         (
@@ -614,6 +636,14 @@ fn render_panel(frame: &mut Frame, app: &App, tab: &Tab, area: Rect) -> super::F
         "Unix time",
         data.unix_timestamp.clone().unwrap_or_else(|| "-".into()),
     ));
+
+    if at_end {
+        rows = vec![
+            ("Offset", format!("0x{:X} (end of file)", doc.buffer.len())),
+            ("", "Cursor is after the last byte.".into()),
+            ("", "Typing here appends bytes.".into()),
+        ];
+    }
 
     let n_fields = doc.fields.len();
     let fields_wanted = (n_fields.max(1) + 2) as u16;
@@ -864,7 +894,7 @@ fn render_hint(frame: &mut Frame, app: &App, area: Rect) {
     } else if app.focus == Focus::Fields {
         "↑↓ choose  Space show/hide  b/t/c border/text/bg color (B/T/C back)  Enter select  r rename  d delete  Esc back"
     } else if app.tab().is_some_and(|t| t.doc.edit_mode) {
-        "type hex/ASCII  Tab column  i overwrite/insert  Del delete  Ctrl+Z undo  Ctrl+S save  Esc view mode"
+        "type hex/ASCII  Tab column  i overwrite/insert  End/→ past last byte to append (insert)  Del delete  Ctrl+Z undo  Ctrl+S save  Esc view mode"
     } else {
         "i edit  v select  / search  n/N next  : jump  y copy  a add field  f fields  e endian  ? help  q quit"
     };
@@ -895,8 +925,9 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
     (
         "Editing",
         &[
-            ("i", "Cycle View -> Overwrite -> Insert -> View"),
-            ("Insert", "Toggle Overwrite / Insert"),
+            ("i", "View -> Overwrite, then switch Overwrite / Insert"),
+            ("Insert", "Insert mode, or switch Overwrite / Insert"),
+            ("End, G (insert)", "Cursor after the last byte, to append bytes"),
             ("Esc", "Back to View Mode"),
             ("Tab", "Switch Hex / ASCII column"),
             ("Del / Backspace", "Delete selected bytes (edit mode)"),
@@ -1219,6 +1250,30 @@ mod tests {
             text.contains("11111111"),
             "wrapped onto a continuation line"
         );
+    }
+
+    #[test]
+    fn end_of_file_position_is_drawn_only_in_insert_mode() {
+        let mut app = app_with(vec![0x41; 3]);
+        let buf = draw(&mut app, 120, 12);
+        let cell = hex_cell(&app, &buf, 0, 3);
+        assert_eq!(cell.symbol(), " ", "no end cell outside Insert mode");
+
+        app.tabs[0].doc.set_edit_mode(Some(rex_core::EditKind::Insert));
+        app.tabs[0].doc.select_offset(3, false);
+        let buf = draw(&mut app, 120, 12);
+        let cell = hex_cell(&app, &buf, 0, 3);
+        assert_eq!(cell.symbol(), "_");
+        assert!(cell.modifier.contains(Modifier::REVERSED), "cursor on the end cell");
+        let text = screen_text(&buf).join("\n");
+        assert!(text.contains("(end of file)"), "inspector explains the position");
+
+        // A full last row gets an extra row for the end position.
+        let mut app = app_with(vec![0x41; 16]);
+        app.tabs[0].doc.set_edit_mode(Some(rex_core::EditKind::Insert));
+        app.tabs[0].doc.select_offset(16, false);
+        let buf = draw(&mut app, 120, 12);
+        assert_eq!(hex_cell(&app, &buf, 1, 0).symbol(), "_");
     }
 
     #[test]

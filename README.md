@@ -15,7 +15,10 @@ Under the hood, a UI-agnostic Rust engine (`crates/rex-core`) drives both front 
 ### Viewing and editing
 - **Hex + ASCII view** with configurable bytes per row and eight byte-coloring modes (plain,
   alternating, byte class, high/low nibble, zero bytes, printable, value bands).
-- **Overwrite and insert editing** directly in the hex or ASCII column, with full undo/redo.
+- **Overwrite and insert editing** directly in the hex or ASCII column, with full undo/redo. `i`
+  enters editing and switches between Overwrite and Insert; Esc returns to View mode. In Insert
+  mode the cursor can move one position past the last byte to append bytes (including to an
+  empty file).
 - **Atomic saves**, so an interrupted write can't leave a half-written file.
 - **Multi-tab workspace**, plus **split view** and **diff view** for comparing two files (GUI).
 - **Compress repeated rows** to collapse long runs of identical data.

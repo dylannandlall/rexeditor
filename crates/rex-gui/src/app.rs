@@ -11,7 +11,7 @@ use egui::{Color32, Context, Key, RichText};
 use crate::cli::{LaunchOptions, apply_offset_with_bounds_notice};
 use crate::file_picker::{FilePicker, PickerOutcome, PickerPurpose, SYSTEM_DIALOG_MIN_HUMAN_TIME};
 use rex_core::{
-    ByteColorMode, CopyFormat, Document, EditKind, SearchMatch, Selection,
+    ByteColorMode, CopyFormat, Document, SearchMatch, Selection,
     entropy::{self, EntropyMessage, EntropyReport, EntropyWorker},
     plugins::{self, Plugin, PluginWorker},
     python::{self, PythonDocument, PythonSession},
@@ -705,7 +705,8 @@ impl RexEditorApp {
             return;
         };
         if !tab.doc.edit_mode {
-            tab.doc.edit_mode = true;
+            let kind = tab.doc.edit_kind;
+            tab.doc.set_edit_mode(Some(kind));
         }
         let text = pasted_event.or_else(crate::clipboard::read_text);
         if let Some(text) = text {
@@ -718,7 +719,8 @@ impl RexEditorApp {
             return;
         };
         if !tab.doc.edit_mode {
-            tab.doc.edit_mode = true;
+            let kind = tab.doc.edit_kind;
+            tab.doc.set_edit_mode(Some(kind));
         }
         let text = pasted_event.or_else(crate::clipboard::read_text);
         if let Some(text) = text {
@@ -1074,23 +1076,16 @@ impl RexEditorApp {
                 tab.doc.commit_pending_edit();
                 tab.doc.select_offset(0, shift);
             }
-            if i.key_pressed(Key::End) && !tab.doc.buffer.is_empty() {
+            if i.key_pressed(Key::End) {
                 tab.doc.commit_pending_edit();
-                tab.doc.select_offset(tab.doc.buffer.len() - 1, shift);
+                // Clamped to the last byte, or the end-of-file position in Insert mode.
+                tab.doc.select_offset(tab.doc.buffer.len(), shift);
             }
             if i.key_pressed(Key::Escape) && tab.doc.edit_mode {
-                tab.doc.commit_pending_edit();
-                tab.doc.edit_mode = false;
-                tab.doc.status = "View Mode".into();
+                tab.doc.set_edit_mode(None);
             }
             if i.key_pressed(Key::Insert) {
-                tab.doc.commit_pending_edit();
-                if !tab.doc.edit_mode {
-                    tab.doc.edit_mode = true;
-                    tab.doc.edit_kind = EditKind::Insert;
-                } else {
-                    tab.doc.edit_kind = tab.doc.edit_kind.toggle();
-                }
+                tab.doc.toggle_insert_key();
             }
             if i.key_pressed(Key::Tab) {
                 tab.doc.commit_pending_edit();
@@ -2330,10 +2325,14 @@ fn render_help_contents(ui: &mut egui::Ui) {
         &[
             (
                 "i",
-                "Cycle editing mode: View Mode -> Edit (Overwrite) -> Edit (Insert) -> View Mode",
+                "Enter Overwrite Mode from View Mode, then switch between Overwrite and Insert",
             ),
             ("Insert", "Toggle between Overwrite and Insert edit modes"),
-            ("Esc", "Return immediately to read-only View Mode"),
+            ("Esc", "Return to read-only View Mode"),
+            (
+                "End / Right Arrow",
+                "In Insert Mode the cursor can move one position past the last byte to append bytes",
+            ),
             ("0-9, A-F", "Type hex nibbles (when in Edit Mode & Hex column)"),
             ("Printable ASCII", "Type ASCII characters (when in Edit Mode & ASCII column)"),
             ("Delete / Backspace", "Delete selected bytes (in Edit Mode)"),

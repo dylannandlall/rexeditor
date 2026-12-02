@@ -70,7 +70,6 @@ pub struct Document {
     pub edit_mode: bool,
     pub edit_kind: EditKind,
     pub edit_high_nibble: bool,
-    pub insert_at_end: bool,
     pub status: String,
     undo_stack: Vec<EditAction>,
     redo_stack: Vec<EditAction>,
@@ -116,7 +115,6 @@ impl Document {
             edit_mode: false,
             edit_kind: EditKind::Overwrite,
             edit_high_nibble: true,
-            insert_at_end: false,
             status: "Ready".into(),
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
@@ -153,9 +151,17 @@ impl Document {
             .unwrap_or_default()
     }
 
-    pub fn row_count(&self) -> usize {
+    /// Physical rows, including the extra row that holds the end-of-file insert
+    /// position when the file length is a whole number of rows (or the file is empty).
+    fn physical_rows(&self) -> usize {
         let bytes_per_row = self.settings.bytes_per_row.max(1);
-        let physical_rows = self.buffer.len().div_ceil(bytes_per_row);
+        let len = self.buffer.len();
+        let extra = self.end_slot_active() && len.is_multiple_of(bytes_per_row);
+        len.div_ceil(bytes_per_row) + usize::from(extra)
+    }
+
+    pub fn row_count(&self) -> usize {
+        let physical_rows = self.physical_rows();
         if self.settings.compress_repeated_rows {
             let hidden = self
                 .collapsed_runs
@@ -210,7 +216,7 @@ impl Document {
             return 0;
         }
         let bytes_per_row = self.settings.bytes_per_row.max(1);
-        let physical_rows = self.buffer.len().div_ceil(bytes_per_row);
+        let physical_rows = self.physical_rows();
         let phys_row = (offset / bytes_per_row).min(physical_rows.saturating_sub(1));
         if self.settings.compress_repeated_rows && !self.collapsed_runs.is_empty() {
             let idx = self
@@ -311,11 +317,78 @@ impl Document {
         self.scroll = self.scroll.min(self.max_scroll());
     }
 
-    pub fn select_offset(&mut self, offset: usize, extend: bool) {
-        if self.buffer.is_empty() {
-            return;
+    /// True in Insert mode, where the cursor may sit one position past the last byte
+    /// (the end-of-file insert position) so bytes can be appended.
+    pub fn end_slot_active(&self) -> bool {
+        self.edit_mode && self.edit_kind == EditKind::Insert
+    }
+
+    /// Largest valid cursor offset: the end-of-file position in Insert mode, otherwise
+    /// the last byte. `None` when the file is empty and not in Insert mode.
+    pub fn max_cursor(&self) -> Option<usize> {
+        if self.end_slot_active() {
+            Some(self.buffer.len())
+        } else {
+            self.buffer.len().checked_sub(1)
         }
-        let offset = offset.min(self.buffer.len() - 1);
+    }
+
+    /// True when the cursor is on the end-of-file insert position (past the last byte).
+    pub fn cursor_at_end(&self) -> bool {
+        self.selection
+            .is_some_and(|selection| selection.cursor >= self.buffer.len())
+    }
+
+    /// Where Insert mode puts new bytes: at the cursor, or at the end of the file.
+    fn insert_offset(&self) -> usize {
+        self.selection
+            .map_or(self.buffer.len(), |selection| selection.cursor)
+            .min(self.buffer.len())
+    }
+
+    /// Switches between View (`None`), Overwrite and Insert mode. Leaving Insert mode moves
+    /// a cursor on the end-of-file position back onto the last byte; entering it on an
+    /// empty file places the cursor at offset 0.
+    pub fn set_edit_mode(&mut self, mode: Option<EditKind>) {
+        self.commit_pending_edit();
+        self.edit_mode = mode.is_some();
+        self.edit_kind = mode.unwrap_or(EditKind::Overwrite);
+        self.edit_high_nibble = true;
+        self.clamp_cursor();
+        self.status = match mode {
+            None => "View Mode".into(),
+            Some(EditKind::Overwrite) => {
+                "Overwrite Mode (press 'i' for Insert Mode, Esc for View Mode)".into()
+            }
+            Some(EditKind::Insert) => {
+                "Insert Mode (press 'i' for Overwrite Mode, Esc for View Mode)".into()
+            }
+        };
+    }
+
+    /// Keeps the selection within the valid cursor range for the current mode.
+    fn clamp_cursor(&mut self) {
+        let Some(max) = self.max_cursor() else {
+            self.selection = None;
+            self.additional_selections.clear();
+            return;
+        };
+        match &mut self.selection {
+            Some(selection) => {
+                selection.anchor = selection.anchor.min(max);
+                selection.cursor = selection.cursor.min(max);
+            }
+            None => self.selection = Some(Selection::new(0)),
+        }
+        let last = self.buffer.len().checked_sub(1);
+        self.additional_selections.retain(|s| last.is_some_and(|l| s.start() <= l));
+    }
+
+    pub fn select_offset(&mut self, offset: usize, extend: bool) {
+        let Some(max) = self.max_cursor() else {
+            return;
+        };
+        let offset = offset.min(max);
         if extend {
             if let Some(selection) = &mut self.selection {
                 selection.cursor = offset;
@@ -327,7 +400,6 @@ impl Document {
             self.additional_selections.clear();
         }
         self.edit_high_nibble = true;
-        self.insert_at_end = false;
         self.ensure_visible(offset);
     }
 
@@ -341,17 +413,14 @@ impl Document {
         }
         self.selection = Some(Selection::new(offset));
         self.edit_high_nibble = true;
-        self.insert_at_end = false;
     }
 
     pub fn move_cursor(&mut self, delta: isize, extend: bool) {
-        if self.buffer.is_empty() {
+        let Some(max) = self.max_cursor() else {
             return;
-        }
+        };
         let current = self.selection.map_or(0, |selection| selection.cursor);
-        let offset = current
-            .saturating_add_signed(delta)
-            .min(self.buffer.len() - 1);
+        let offset = current.saturating_add_signed(delta).min(max);
         self.select_offset(offset, extend);
         self.edit_high_nibble = true;
     }
@@ -380,7 +449,10 @@ impl Document {
         };
         let mut bytes = Vec::new();
         for range in self.selected_ranges() {
-            let start = range.start().min(last);
+            if range.start() > last {
+                continue;
+            }
+            let start = range.start();
             let end = range.end().min(last);
             bytes.extend(self.buffer.read_range(start, end - start + 1));
         }
@@ -394,7 +466,10 @@ impl Document {
         let Some(last) = self.buffer.len().checked_sub(1) else {
             return Vec::new();
         };
-        let start = selection.start().min(last);
+        if selection.start() > last {
+            return Vec::new();
+        }
+        let start = selection.start();
         let end = selection.end().min(last);
         let len = (end - start + 1).min(max_len);
         self.buffer.read_range(start, len)
@@ -406,10 +481,10 @@ impl Document {
         let Some(selection) = self.selection else {
             return Vec::new();
         };
-        let Some(last) = self.buffer.len().checked_sub(1) else {
+        if selection.start() >= self.buffer.len() {
             return Vec::new();
-        };
-        let start = selection.start().min(last);
+        }
+        let start = selection.start();
         let len = (self.buffer.len() - start).min(max_len);
         self.buffer.read_range(start, len)
     }
@@ -480,25 +555,26 @@ impl Document {
                 .any(|selection| selection.contains(offset))
     }
 
+    /// The `i` key: enters Overwrite mode from View mode, then switches between
+    /// Overwrite and Insert. Esc (`set_edit_mode(None)`) returns to View mode.
     pub fn cycle_edit_mode(&mut self) {
-        self.commit_pending_edit();
-        if !self.edit_mode {
-            self.edit_mode = true;
-            self.edit_kind = EditKind::Overwrite;
-            self.edit_high_nibble = true;
-            self.insert_at_end = false;
-            self.status = "Overwrite Mode (press 'i' for Insert Mode, Esc for View Mode)".into();
-        } else if self.edit_kind == EditKind::Overwrite {
-            self.edit_kind = EditKind::Insert;
-            self.edit_high_nibble = true;
-            self.status = "Insert Mode (press 'i' or Esc for View Mode)".into();
+        let next = if self.edit_mode && self.edit_kind == EditKind::Overwrite {
+            EditKind::Insert
         } else {
-            self.edit_mode = false;
-            self.edit_kind = EditKind::Overwrite;
-            self.edit_high_nibble = true;
-            self.insert_at_end = false;
-            self.status = "View Mode".into();
-        }
+            EditKind::Overwrite
+        };
+        self.set_edit_mode(Some(next));
+    }
+
+    /// The Insert key: enters Insert mode from View mode, otherwise toggles
+    /// Overwrite/Insert.
+    pub fn toggle_insert_key(&mut self) {
+        let next = if self.edit_mode {
+            self.edit_kind.toggle()
+        } else {
+            EditKind::Insert
+        };
+        self.set_edit_mode(Some(next));
     }
 
     pub fn edit_nibble(&mut self, nibble: u8) {
@@ -542,13 +618,7 @@ impl Document {
     }
 
     fn insert_nibble(&mut self, nibble: u8) {
-        let offset = if self.insert_at_end {
-            self.buffer.len()
-        } else {
-            self.selection
-                .map(|selection| selection.cursor)
-                .unwrap_or(self.buffer.len())
-        };
+        let offset = self.insert_offset();
         if self.edit_high_nibble {
             self.pending_edit = Some(PendingEdit::Insert {
                 offset,
@@ -575,9 +645,10 @@ impl Document {
         self.redo_stack.clear();
         self.edit_high_nibble = true;
         self.additional_selections.clear();
-        let next = (offset + 1).min(self.buffer.len().saturating_sub(1));
+        // The cursor moves past the new byte, onto the byte that was at the cursor (or the
+        // end-of-file position), so typing keeps inserting in order.
+        let next = offset + 1;
         self.selection = Some(Selection::new(next));
-        self.insert_at_end = offset + 1 == self.buffer.len();
         self.ensure_visible(next);
         self.status = format!("Inserted {byte:02X} at 0x{offset:X}; Ctrl+S saves");
     }
@@ -595,13 +666,7 @@ impl Document {
                 }
             }
             EditKind::Insert => {
-                let offset = if self.insert_at_end {
-                    self.buffer.len()
-                } else {
-                    self.selection
-                        .map(|selection| selection.cursor)
-                        .unwrap_or(self.buffer.len())
-                };
+                let offset = self.insert_offset();
                 self.insert_bytes(offset, &[byte]);
             }
         }
@@ -656,9 +721,9 @@ impl Document {
         self.redo_stack.clear();
         self.edit_high_nibble = true;
         self.additional_selections.clear();
-        let next = (offset + data.len()).min(self.buffer.len().saturating_sub(1));
+        let max = self.max_cursor().unwrap_or(0);
+        let next = (offset + data.len()).min(max);
         self.selection = Some(Selection::new(next));
-        self.insert_at_end = offset + data.len() == self.buffer.len();
         self.ensure_visible(next);
         self.status = format!(
             "Inserted {} byte(s) at 0x{offset:X}; Ctrl+S saves",
@@ -689,14 +754,7 @@ impl Document {
         });
         self.redo_stack.clear();
         self.additional_selections.clear();
-        self.insert_at_end = false;
-        if self.buffer.is_empty() {
-            self.selection = None;
-        } else {
-            let next = start.min(self.buffer.len() - 1);
-            self.selection = Some(Selection::new(next));
-            self.ensure_visible(next);
-        }
+        self.place_cursor_after_change(start);
         self.status = format!("Deleted {} byte(s); Ctrl+S saves", removed.len());
     }
 
@@ -731,13 +789,7 @@ impl Document {
         }
         match self.edit_kind {
             EditKind::Insert => {
-                let offset = if self.insert_at_end {
-                    self.buffer.len()
-                } else {
-                    self.selection
-                        .map(|selection| selection.cursor)
-                        .unwrap_or(self.buffer.len())
-                };
+                let offset = self.insert_offset();
                 self.insert_bytes(offset, &bytes);
             }
             EditKind::Overwrite => {
@@ -762,13 +814,7 @@ impl Document {
         }
         match self.edit_kind {
             EditKind::Insert => {
-                let offset = if self.insert_at_end {
-                    self.buffer.len()
-                } else {
-                    self.selection
-                        .map(|selection| selection.cursor)
-                        .unwrap_or(self.buffer.len())
-                };
+                let offset = self.insert_offset();
                 self.insert_bytes(offset, bytes);
             }
             EditKind::Overwrite => {
@@ -822,14 +868,7 @@ impl Document {
         };
         self.redo_stack.push(action);
         self.additional_selections.clear();
-        self.insert_at_end = false;
-        if self.buffer.is_empty() {
-            self.selection = None;
-        } else {
-            let selection = offset.min(self.buffer.len() - 1);
-            self.selection = Some(Selection::new(selection));
-            self.ensure_visible(selection);
-        }
+        self.place_cursor_after_change(offset);
         self.status = format!("Undid {description} at 0x{offset:X}");
     }
 
@@ -856,14 +895,7 @@ impl Document {
         };
         self.undo_stack.push(action);
         self.additional_selections.clear();
-        self.insert_at_end = false;
-        if self.buffer.is_empty() {
-            self.selection = None;
-        } else {
-            let selection = offset.min(self.buffer.len() - 1);
-            self.selection = Some(Selection::new(selection));
-            self.ensure_visible(selection);
-        }
+        self.place_cursor_after_change(offset);
         self.status = format!("Redid {description} at 0x{offset:X}");
     }
 
@@ -1072,6 +1104,19 @@ impl Document {
 
     pub fn parse_offset(input: &str) -> Result<usize, String> {
         parse_offset(input)
+    }
+
+    /// Puts the cursor at `offset` after an edit, clamped to the valid range for the
+    /// current mode (no selection on an empty file outside Insert mode).
+    fn place_cursor_after_change(&mut self, offset: usize) {
+        match self.max_cursor() {
+            Some(max) => {
+                let at = offset.min(max);
+                self.selection = Some(Selection::new(at));
+                self.ensure_visible(at);
+            }
+            None => self.selection = None,
+        }
     }
 
     fn insert_bytes_at(&mut self, offset: usize, bytes_to_insert: &[u8]) {
@@ -1664,21 +1709,144 @@ mod tests {
     }
 
     #[test]
-    fn cycle_edit_mode_rotates_view_overwrite_insert() {
+    fn i_key_switches_overwrite_and_insert_and_esc_returns_to_view() {
         let mut doc = Document::from_bytes("sample.bin".into(), vec![0x11, 0x22]);
         assert!(!doc.edit_mode);
 
         doc.cycle_edit_mode();
         assert!(doc.edit_mode);
-        assert_eq!(doc.edit_kind, EditKind::Overwrite);
+        assert_eq!(doc.edit_kind, EditKind::Overwrite, "View -> Overwrite");
 
         doc.cycle_edit_mode();
-        assert!(doc.edit_mode);
-        assert_eq!(doc.edit_kind, EditKind::Insert);
+        assert_eq!(doc.edit_kind, EditKind::Insert, "Overwrite -> Insert");
 
         doc.cycle_edit_mode();
-        assert!(!doc.edit_mode);
+        assert!(doc.edit_mode, "'i' never goes back to View mode");
+        assert_eq!(doc.edit_kind, EditKind::Overwrite, "Insert -> Overwrite");
+
+        doc.set_edit_mode(None);
+        assert!(!doc.edit_mode, "Esc returns to View mode");
+
+        doc.toggle_insert_key();
+        assert_eq!((doc.edit_mode, doc.edit_kind), (true, EditKind::Insert));
+        doc.toggle_insert_key();
         assert_eq!(doc.edit_kind, EditKind::Overwrite);
+    }
+
+    fn insert_doc(bytes: Vec<u8>) -> Document {
+        let mut doc = Document::from_bytes("sample.bin".into(), bytes);
+        doc.select_offset(0, false);
+        doc.set_edit_mode(Some(EditKind::Insert));
+        doc
+    }
+
+    fn type_hex(doc: &mut Document, digits: &str) {
+        for d in digits.chars() {
+            doc.edit_nibble(d.to_digit(16).unwrap() as u8);
+        }
+    }
+
+    #[test]
+    fn cursor_reaches_end_of_file_position_only_in_insert_mode() {
+        let mut doc = Document::from_bytes("sample.bin".into(), vec![1, 2, 3]);
+        doc.select_offset(99, false);
+        assert_eq!(doc.selection.unwrap().cursor, 2, "View mode stops on the last byte");
+        doc.move_cursor(1, false);
+        assert_eq!(doc.selection.unwrap().cursor, 2);
+
+        doc.set_edit_mode(Some(EditKind::Insert));
+        doc.move_cursor(1, false);
+        assert_eq!(doc.selection.unwrap().cursor, 3, "Insert mode can go one past the end");
+        assert!(doc.cursor_at_end());
+        doc.move_cursor(1, false);
+        assert_eq!(doc.selection.unwrap().cursor, 3, "but no further");
+
+        doc.set_edit_mode(Some(EditKind::Overwrite));
+        assert_eq!(doc.selection.unwrap().cursor, 2, "leaving Insert moves back onto a byte");
+        doc.set_edit_mode(Some(EditKind::Insert));
+        doc.select_offset(usize::MAX, false);
+        doc.set_edit_mode(None);
+        assert_eq!(doc.selection.unwrap().cursor, 2);
+    }
+
+    #[test]
+    fn typing_at_the_end_of_file_appends_in_order() {
+        let mut doc = insert_doc(vec![0x11, 0x22]);
+        doc.select_offset(2, false);
+        assert!(doc.cursor_at_end());
+        type_hex(&mut doc, "AABB");
+        assert_eq!(doc.buffer.read_range(0, 4), vec![0x11, 0x22, 0xAA, 0xBB]);
+        assert_eq!(doc.selection.unwrap().cursor, 4, "cursor stays at the end position");
+
+        // With the cursor on the last byte, the new byte goes before it (insert-before).
+        doc.select_offset(3, false);
+        type_hex(&mut doc, "CC");
+        assert_eq!(doc.buffer.read_range(0, 5), vec![0x11, 0x22, 0xAA, 0xCC, 0xBB]);
+        assert_eq!(doc.selection.unwrap().cursor, 4, "cursor stays on the byte it was on");
+
+        doc.edit_ascii_char('Z');
+        assert_eq!(doc.buffer.read_range(4, 2), vec![b'Z', 0xBB]);
+        doc.select_offset(usize::MAX, false);
+        doc.paste_hex_bytes("01 02");
+        assert_eq!(doc.buffer.len(), 8);
+        assert_eq!(doc.buffer.read_range(6, 2), vec![0x01, 0x02]);
+        assert!(doc.cursor_at_end());
+    }
+
+    #[test]
+    fn empty_file_accepts_insertion() {
+        let mut doc = Document::from_bytes("empty.bin".into(), Vec::new());
+        assert!(doc.selection.is_none());
+        doc.set_edit_mode(Some(EditKind::Insert));
+        assert_eq!(doc.selection.unwrap().cursor, 0, "cursor appears at the end position");
+        assert_eq!(doc.row_count(), 1, "a row is shown for the end position");
+        type_hex(&mut doc, "DEAD");
+        assert_eq!(doc.buffer.read_range(0, 2), vec![0xDE, 0xAD]);
+        doc.undo();
+        doc.undo();
+        assert!(doc.buffer.is_empty());
+        assert_eq!(doc.selection.unwrap().cursor, 0);
+        doc.set_edit_mode(None);
+        assert!(doc.selection.is_none());
+        assert_eq!(doc.row_count(), 0);
+    }
+
+    #[test]
+    fn end_position_gets_its_own_row_when_the_last_row_is_full() {
+        let mut doc = Document::from_bytes("sample.bin".into(), vec![0; 32]);
+        assert_eq!(doc.row_count(), 2);
+        doc.set_edit_mode(Some(EditKind::Insert));
+        assert_eq!(doc.row_count(), 3);
+        assert_eq!(doc.display_row(2), DisplayRow::Bytes { offset: 32 });
+        assert_eq!(doc.display_row_for_offset(32), 2);
+        doc.set_edit_mode(Some(EditKind::Overwrite));
+        assert_eq!(doc.row_count(), 2);
+
+        // A partial last row already has room for the end position.
+        let mut doc = Document::from_bytes("sample.bin".into(), vec![0; 20]);
+        doc.set_edit_mode(Some(EditKind::Insert));
+        assert_eq!(doc.row_count(), 2);
+        assert_eq!(doc.display_row_for_offset(20), 1);
+    }
+
+    #[test]
+    fn end_position_reads_no_bytes_and_backspace_removes_the_last_byte() {
+        let mut doc = insert_doc(vec![1, 2, 3]);
+        doc.select_offset(3, false);
+        assert!(doc.selected_bytes().is_empty());
+        assert!(doc.current_bytes(8).is_empty());
+        assert!(doc.inspector_window_bytes(8).is_empty());
+        assert_eq!(doc.format_selected_bytes(CopyFormat::HexCompact), None);
+
+        doc.delete_selected_bytes();
+        assert_eq!(doc.buffer.read_range(0, 2), vec![1, 2]);
+        assert_eq!(doc.buffer.len(), 2);
+        assert_eq!(doc.selection.unwrap().cursor, 2, "still at the end position");
+
+        // A selection running onto the end position covers only real bytes.
+        doc.select_offset(1, false);
+        doc.select_offset(2, true);
+        assert_eq!(doc.selected_bytes(), vec![2]);
     }
 
     #[test]
