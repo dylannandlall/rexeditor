@@ -134,6 +134,11 @@ rexeditor/
 - The Open dialog (built-in picker and rfd) starts there if the folder still exists, else the active file's folder, else the cwd.
 - rfd's zenity backend ignores `set_directory`; it only forwards the file name as `--filename`, so the app passes the last opened file path (zenity 4 opens its folder and preselects it; a folder path alone opens the *parent*). Tests never write the real state file (`gui_state_path` is `None` under `cfg(test)`).
 
+### ✅ Python console: reassigning `buffer` + size changes
+- The bridge (`python.rs` BRIDGE script) tracks the object each `buffer_N` refers to (`_installed`). Before every `:apply` and every selection update, `_adopt_reassigned()` picks up `buffer = …`, `buffer_N = …` or `buffers['buffer_N'] = …` (bytes / bytearray / memoryview / list of ints; `str` and `int` are rejected with a clear error, since `bytearray(42)` would mean 42 zero bytes), re-binds the aliases and rebuilds the `selected` memoryviews. Without this, any cursor move silently reset `buffer` to the original object.
+- The GUI applies snapshots with `Document::replace_contents`: it trims the common prefix/suffix, so a same-length change becomes an Overwrite and a size change becomes one `EditAction::Replace` (single undo step; fields shift via delete+insert). The console prints `buffer_N (file): applied, A -> B bytes`.
+- Files over `PYTHON_SNAPSHOT_LIMIT` (32 MiB) give Python only a prefix (`python.truncated`); only same-size edits apply there, otherwise the console shows an error instead of truncating the file.
+
 ---
 
 ## 4. Future Milestones to Undertake

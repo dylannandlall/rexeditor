@@ -55,7 +55,11 @@ Under the hood, a UI-agnostic Rust engine (`crates/rex-core`) drives both front 
 
 ### Analysis tools (GUI)
 - **Entropy view:** Shannon entropy plot and byte-frequency histogram, computed in the background.
-- **Python console:** a persistent Python 3 REPL for scripting against the open file.
+- **Python console:** a persistent Python 3 REPL for scripting against the open file. Edit
+  `buffer` in place (`buffer[0] = 0xFF`) or assign a new value, which may change the file's size
+  (`buffer = buffer + b"TEST"`, `buffer = bytes.fromhex("DEADBEEF")`). Then run `:apply` (or click
+  **Apply Buffers**) to write it back as one undoable edit. Other open files are `buffer_1`,
+  `buffer_2`, … Files over 32 MiB expose only their first 32 MiB, and their size can't change.
 
 ### Terminal UI
 Run `rexeditor --tui [FILEPATH]...` to use the editor inside a terminal, with no X11, Wayland or

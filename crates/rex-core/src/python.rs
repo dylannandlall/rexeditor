@@ -133,9 +133,71 @@ def rexedit_help():
     print("Active: buffer, selected, selected_ranges, selection_start/end, selection_ranges")
     print("All binaries: buffers['buffer_N'], selected_buffers['buffer_N'], selected_range_buffers['buffer_N']")
     print("Imports: ast, base64, binascii, hashlib, math, pathlib, re, signal, struct, zlib")
-    print("Use :apply in rexedit to apply same-length changes to every open buffer.")
+    print("Edit buffer in place (buffer[0] = 0xFF) or assign a new one (buffer = buffer + b'TEST');")
+    print("the size may change. Then run :apply to write every buffer back to rexedit.")
 
 namespace["rexedit_help"] = rexedit_help
+
+# The bytearray each buffer_N currently refers to on the rexedit side. Console code may
+# rebind `buffer`, `buffer_N` or `buffers['buffer_N']` to a new object (often of another
+# length); _adopt_reassigned() picks that up before each :apply and selection update.
+_installed = dict(buffers)
+
+def _as_bytearray(name, value):
+    if isinstance(value, bytearray):
+        return value
+    if isinstance(value, str):
+        raise TypeError(f"{name} is a str; use b'...', '...'.encode() or bytes.fromhex('...')")
+    if isinstance(value, int):
+        # bytearray(42) would silently mean "42 zero bytes".
+        raise TypeError(
+            f"{name} must be bytes, bytearray, memoryview or a list of 0-255 ints, not int "
+            f"(for N zero bytes use bytes(N))"
+        )
+    try:
+        return bytearray(value)
+    except (TypeError, ValueError):
+        raise TypeError(
+            f"{name} must be bytes, bytearray, memoryview or a list of 0-255 ints, "
+            f"not {type(value).__name__}"
+        ) from None
+
+def _install(index, new_buffer):
+    key = f"buffer_{index}"
+    _installed[key] = new_buffer
+    buffers[key] = new_buffer
+    namespace[key] = new_buffer
+    views = [memoryview(new_buffer)[s:e + 1] for s, e in selection_ranges_buffers[key]]
+    value = views[0] if len(views) == 1 else views
+    selected_buffers[key] = value
+    selected_range_buffers[key] = views
+    namespace[f"selected_{index}"] = value
+    namespace[f"selected_ranges_{index}"] = views
+    if index == active_index:
+        namespace["buffer"] = new_buffer
+        namespace["selected"] = value
+        namespace["selected_ranges"] = views
+
+def _adopt_reassigned():
+    errors = []
+    for document in documents:
+        index = document["index"]
+        key = f"buffer_{index}"
+        current = _installed[key]
+        candidates = [(f"buffers['{key}']", buffers.get(key)), (key, namespace.get(key))]
+        if index == active_index:
+            candidates.append(("buffer", namespace.get("buffer")))
+        chosen = None
+        for name, value in candidates:
+            if value is current:
+                continue
+            try:
+                chosen = _as_bytearray(name, value)
+            except TypeError as err:
+                errors.append(str(err))
+        if chosen is not None:
+            _install(index, chosen)
+    return errors
 
 cmd_queue = queue.SimpleQueue()
 executing_event = threading.Event()
@@ -163,11 +225,21 @@ while True:
     executing_event.set()
     try:
         if request["kind"] == "apply":
-            for document in documents:
-                key = f"buffer_{document['index']}"
-                pathlib.Path(document['snapshot']).write_bytes(buffers[key])
-            response = {"output": "Applied Python buffers to rexedit.", "error": None, "applied": True}
+            errors = _adopt_reassigned()
+            if errors:
+                response = {
+                    "output": "",
+                    "error": "Nothing applied: " + "; ".join(errors),
+                    "applied": False,
+                }
+            else:
+                for document in documents:
+                    key = f"buffer_{document['index']}"
+                    pathlib.Path(document['snapshot']).write_bytes(buffers[key])
+                response = {"output": "Applied Python buffers to rexedit.", "error": None, "applied": True}
         elif request["kind"] == "select":
+            # Keep a reassigned buffer before re-binding names for the new selection.
+            _adopt_reassigned()
             active_index = int(request["active_index"])
             idx = int(request["index"])
             key = f"buffer_{idx}"
@@ -673,6 +745,98 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+
+    fn doc(index: usize, bytes: &[u8]) -> PythonDocument {
+        PythonDocument {
+            index,
+            bytes: bytes.to_vec(),
+            selection_start: 0,
+            selection_end: 0,
+            selections: vec![(0, 0)],
+        }
+    }
+
+    fn run(session: &PythonSession, source: &str) -> PythonResponse {
+        session.execute(source.into()).unwrap();
+        session.responses.recv_timeout(Duration::from_secs(5)).unwrap()
+    }
+
+    fn apply(session: &PythonSession) -> PythonResponse {
+        session.apply().unwrap();
+        session.responses.recv_timeout(Duration::from_secs(5)).unwrap()
+    }
+
+    #[test]
+    fn reassigning_buffer_applies_the_new_bytes_including_size_changes() {
+        if find_python().is_none() {
+            return;
+        }
+        let session = PythonSession::start(vec![doc(0, &[1, 2, 3])], 0).unwrap();
+        assert_eq!(run(&session, "buffer = buffer + b'TEST'").error, None);
+        let response = apply(&session);
+        assert!(response.applied, "{response:?}");
+        assert_eq!(fs::read(&session.snapshots[0].path).unwrap(), b"\x01\x02\x03TEST");
+
+        // Later in-place edits act on the new buffer, and the aliases follow it.
+        run(&session, "buffer[0] = 0xFF");
+        assert_eq!(run(&session, "buffer_0 is buffer and len(buffers['buffer_0'])").output, "7");
+        apply(&session);
+        assert_eq!(fs::read(&session.snapshots[0].path).unwrap(), b"\xFF\x02\x03TEST");
+
+        // Shrinking, and plain bytes / lists of ints work too.
+        run(&session, "buffer = b'AB'");
+        apply(&session);
+        assert_eq!(fs::read(&session.snapshots[0].path).unwrap(), b"AB");
+        run(&session, "buffer = [0x10, 0x20]");
+        apply(&session);
+        assert_eq!(fs::read(&session.snapshots[0].path).unwrap(), [0x10, 0x20]);
+    }
+
+    #[test]
+    fn reassignment_survives_selection_updates() {
+        if find_python().is_none() {
+            return;
+        }
+        let session = PythonSession::start(vec![doc(0, &[1, 2, 3, 4])], 0).unwrap();
+        run(&session, "buffer = bytearray(b'NEW BYTES')");
+        // Moving the cursor in rexedit re-binds `buffer` and `selected`.
+        // (Selection updates send no response; commands are handled in order.)
+        session.update_selection(0, 0, 1, 2, vec![(1, 2)]).unwrap();
+        assert_eq!(run(&session, "bytes(buffer)").output, "b'NEW BYTES'");
+        assert_eq!(run(&session, "bytes(selected)").output, "b'EW'", "selection views the new buffer");
+        apply(&session);
+        assert_eq!(fs::read(&session.snapshots[0].path).unwrap(), b"NEW BYTES");
+    }
+
+    #[test]
+    fn each_open_file_can_be_reassigned() {
+        if find_python().is_none() {
+            return;
+        }
+        let session = PythonSession::start(vec![doc(0, &[1]), doc(1, &[2])], 0).unwrap();
+        run(&session, "buffer_1 = b'second file'\nbuffers['buffer_0'] = b'first'");
+        apply(&session);
+        assert_eq!(fs::read(&session.snapshots[0].path).unwrap(), b"first");
+        assert_eq!(fs::read(&session.snapshots[1].path).unwrap(), b"second file");
+    }
+
+    #[test]
+    fn invalid_reassignment_reports_an_error_and_applies_nothing() {
+        if find_python().is_none() {
+            return;
+        }
+        let session = PythonSession::start(vec![doc(0, &[1, 2, 3])], 0).unwrap();
+        run(&session, "buffer = 'not bytes'");
+        let response = apply(&session);
+        assert!(!response.applied);
+        let err = response.error.unwrap();
+        assert!(err.contains("buffer is a str") && err.contains("encode"), "{err}");
+        assert_eq!(fs::read(&session.snapshots[0].path).unwrap(), [1, 2, 3]);
+
+        run(&session, "buffer = 42");
+        let err = apply(&session).error.unwrap();
+        assert!(err.contains("not int"), "{err}");
+    }
 
     #[test]
     fn persistent_python_session_evaluates_and_applies_buffer_edits() {
