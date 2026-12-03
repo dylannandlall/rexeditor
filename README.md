@@ -67,7 +67,10 @@ The terminal UI shares the engine and overlay files with the GUI:
 - Hex/ASCII view with overwrite and insert editing and undo/redo.
 - Search (`/`, then `n`/`N`), jump to offset (`:`), Data Inspector, and overlay fields.
 - Mouse clicks, drag-selection and wheel scrolling in terminals that support them.
-- Copy (`y` / `Ctrl+C`) through the terminal clipboard (OSC 52), which also works over SSH.
+- Copy (`y` / `Ctrl+C`) to the system clipboard. Locally this uses `wl-copy`, `xclip` or `xsel`
+  (`clip.exe` on Windows/WSL, `pbcopy` on macOS) if installed. Builds that include the GUI fall
+  back to a built-in clipboard library. The TUI also always sends OSC 52, so copying works over
+  SSH in terminals that support it.
 - Shell-style Tab path completion in the Open (`Ctrl+O`) and Save-as prompts.
 - Bytes per row fit the terminal width (16 by default) and can be changed manually.
 

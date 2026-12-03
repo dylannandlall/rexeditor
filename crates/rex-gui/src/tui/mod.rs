@@ -8,6 +8,7 @@
 //! cargo build --release -p rex-gui --no-default-features --features tui
 //! ```
 
+mod clipboard;
 mod view;
 
 use std::io;
@@ -355,6 +356,8 @@ pub struct App {
     drag: Option<Position>,
     /// Text queued for the terminal clipboard (OSC 52), written after the frame.
     pending_clipboard: Option<String>,
+    /// Direct system clipboard access (`None` in tests, so they never touch it).
+    system_clipboard: Option<clipboard::SystemClipboard>,
 }
 
 pub fn run(options: LaunchOptions) -> io::Result<()> {
@@ -407,6 +410,7 @@ impl App {
             should_quit: false,
             drag: None,
             pending_clipboard: None,
+            system_clipboard: (!cfg!(test)).then(clipboard::SystemClipboard::default),
         }
     }
 
@@ -1184,7 +1188,13 @@ impl App {
         match tab.doc.format_selected_bytes(format) {
             Some(text) => {
                 let count = tab.doc.selected_bytes().len();
-                tab.doc.status = format!("Copied {count} byte(s) as {label}");
+                let route = self
+                    .system_clipboard
+                    .as_mut()
+                    .map_or(clipboard::Copied::TerminalOnly, |cb| cb.copy(&text));
+                tab.doc.status = copy_status(count, label, &route);
+                // OSC 52 is always sent too: it reaches the local clipboard over SSH in
+                // terminals that support it.
                 self.pending_clipboard = Some(text);
             }
             None => tab.doc.status = "No bytes selected to copy".into(),
@@ -1270,6 +1280,19 @@ fn normalize_backspace(key: KeyEvent) -> KeyEvent {
         KeyEvent::new_with_kind(KeyCode::Backspace, KeyModifiers::NONE, key.kind)
     } else {
         key
+    }
+}
+
+fn copy_status(count: usize, label: &str, route: &clipboard::Copied) -> String {
+    match route {
+        clipboard::Copied::Tool(tool) => {
+            format!("Copied {count} byte(s) as {label} to the clipboard ({tool})")
+        }
+        clipboard::Copied::Library => format!("Copied {count} byte(s) as {label} to the clipboard"),
+        clipboard::Copied::TerminalOnly => format!(
+            "Sent {count} byte(s) as {label} to the terminal clipboard (OSC 52). If it didn't \
+             arrive, install xclip, xsel or wl-clipboard, or use a terminal with OSC 52 support"
+        ),
     }
 }
 
@@ -1714,6 +1737,16 @@ mod tests {
         type_str(&mut app, "i");
         app.handle_key(ctrl_h);
         assert_eq!(app.tab().unwrap().doc.buffer.read_range(0, 2), vec![0x22, 0x33]);
+    }
+
+    #[test]
+    fn copy_status_says_where_the_bytes_went() {
+        let tool = copy_status(3, "hex", &clipboard::Copied::Tool("xclip"));
+        assert_eq!(tool, "Copied 3 byte(s) as hex to the clipboard (xclip)");
+        let lib = copy_status(1, "ASCII", &clipboard::Copied::Library);
+        assert_eq!(lib, "Copied 1 byte(s) as ASCII to the clipboard");
+        let osc = copy_status(2, "hex", &clipboard::Copied::TerminalOnly);
+        assert!(osc.contains("OSC 52") && osc.contains("xclip"), "{osc}");
     }
 
     #[test]
