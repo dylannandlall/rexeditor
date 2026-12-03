@@ -55,7 +55,11 @@ Under the hood, a UI-agnostic Rust engine (`crates/rex-core`) drives both front 
 
 ### Analysis tools (GUI)
 - **Entropy view:** Shannon entropy plot and byte-frequency histogram, computed in the background.
-- **Python console:** a persistent Python 3 REPL for scripting against the open file.
+- **Python console:** a persistent Python 3 REPL for scripting against the open file. Edit
+  `buffer` in place (`buffer[0] = 0xFF`) or assign a new value, which may change the file's size
+  (`buffer = buffer + b"TEST"`, `buffer = bytes.fromhex("DEADBEEF")`). Then run `:apply` (or click
+  **Apply Buffers**) to write it back as one undoable edit. Other open files are `buffer_1`,
+  `buffer_2`, … Files over 32 MiB expose only their first 32 MiB, and their size can't change.
 
 ### Terminal UI
 Run `rexeditor --tui [FILEPATH]...` to use the editor inside a terminal, with no X11, Wayland or
@@ -67,7 +71,10 @@ The terminal UI shares the engine and overlay files with the GUI:
 - Hex/ASCII view with overwrite and insert editing and undo/redo.
 - Search (`/`, then `n`/`N`), jump to offset (`:`), Data Inspector, and overlay fields.
 - Mouse clicks, drag-selection and wheel scrolling in terminals that support them.
-- Copy (`y` / `Ctrl+C`) through the terminal clipboard (OSC 52), which also works over SSH.
+- Copy (`y` / `Ctrl+C`) to the system clipboard. Locally this uses `wl-copy`, `xclip` or `xsel`
+  (`clip.exe` on Windows/WSL, `pbcopy` on macOS) if installed. Builds that include the GUI fall
+  back to a built-in clipboard library. The TUI also always sends OSC 52, so copying works over
+  SSH in terminals that support it.
 - Shell-style Tab path completion in the Open (`Ctrl+O`) and Save-as prompts.
 - Bytes per row fit the terminal width (16 by default) and can be changed manually.
 

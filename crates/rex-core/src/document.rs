@@ -28,6 +28,12 @@ pub enum EditAction {
         offset: usize,
         bytes: Vec<u8>,
     },
+    /// `before` at `offset` was replaced by `after` (lengths may differ).
+    Replace {
+        offset: usize,
+        before: Vec<u8>,
+        after: Vec<u8>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -731,6 +737,65 @@ impl Document {
         );
     }
 
+    /// Replaces the whole file with `new_bytes` as a single undoable edit. Only the part
+    /// that differs is touched (common leading and trailing bytes are kept), so overlay
+    /// fields before and after the change stay where they are. Returns false if nothing
+    /// changed.
+    pub fn replace_contents(&mut self, new_bytes: &[u8]) -> bool {
+        self.commit_pending_edit();
+        let old_len = self.buffer.len();
+        let old = self.buffer.read_range(0, old_len);
+        if old == new_bytes {
+            return false;
+        }
+        let prefix = old
+            .iter()
+            .zip(new_bytes)
+            .take_while(|(a, b)| a == b)
+            .count();
+        let max_suffix = old_len.min(new_bytes.len()) - prefix;
+        let suffix = old[prefix..]
+            .iter()
+            .rev()
+            .zip(new_bytes[prefix..].iter().rev())
+            .take(max_suffix)
+            .take_while(|(a, b)| a == b)
+            .count();
+        let before = old[prefix..old_len - suffix].to_vec();
+        let after = new_bytes[prefix..new_bytes.len() - suffix].to_vec();
+        if before.len() == after.len() {
+            self.overwrite_bytes(prefix, &after);
+            self.place_cursor_after_change(prefix);
+        } else {
+            self.delete_bytes_at(prefix, before.len());
+            self.insert_bytes_at(prefix, &after);
+            self.undo_stack.push(EditAction::Replace {
+                offset: prefix,
+                before: before.clone(),
+                after: after.clone(),
+            });
+            self.redo_stack.clear();
+            self.additional_selections.clear();
+            self.place_cursor_after_change(prefix);
+        }
+        let total = new_bytes.len();
+        self.status = match (before.len(), after.len()) {
+            (0, added) => {
+                format!("Inserted {added} byte(s) at 0x{prefix:X} (now {total} bytes); Ctrl+S saves")
+            }
+            (removed, 0) => {
+                format!("Deleted {removed} byte(s) at 0x{prefix:X} (now {total} bytes); Ctrl+S saves")
+            }
+            (old_n, new_n) if old_n == new_n => {
+                format!("Replaced {new_n} byte(s) at 0x{prefix:X}; Ctrl+S saves")
+            }
+            (old_n, new_n) => format!(
+                "Replaced {old_n} byte(s) with {new_n} at 0x{prefix:X} (now {total} bytes); Ctrl+S saves"
+            ),
+        };
+        true
+    }
+
     pub fn delete_selected_bytes(&mut self) {
         self.commit_pending_edit();
         let Some(selection) = self.selection else {
@@ -865,6 +930,15 @@ impl Document {
                 self.insert_bytes_at(*offset, bytes);
                 (*offset, "deletion")
             }
+            EditAction::Replace {
+                offset,
+                before,
+                after,
+            } => {
+                self.delete_bytes_at(*offset, after.len());
+                self.insert_bytes_at(*offset, before);
+                (*offset, "replacement")
+            }
         };
         self.redo_stack.push(action);
         self.additional_selections.clear();
@@ -891,6 +965,15 @@ impl Document {
             EditAction::Delete { offset, bytes } => {
                 self.delete_bytes_at(*offset, bytes.len());
                 (*offset, "deletion")
+            }
+            EditAction::Replace {
+                offset,
+                before,
+                after,
+            } => {
+                self.delete_bytes_at(*offset, before.len());
+                self.insert_bytes_at(*offset, after);
+                (*offset, "replacement")
             }
         };
         self.undo_stack.push(action);
@@ -1827,6 +1910,53 @@ mod tests {
         doc.set_edit_mode(Some(EditKind::Insert));
         assert_eq!(doc.row_count(), 2);
         assert_eq!(doc.display_row_for_offset(20), 1);
+    }
+
+    #[test]
+    fn replace_contents_grows_shrinks_and_undoes_as_one_step() {
+        let mut doc = Document::from_bytes("sample.bin".into(), vec![1, 2, 3, 4]);
+        assert!(!doc.replace_contents(&[1, 2, 3, 4]), "no change");
+
+        assert!(doc.replace_contents(&[1, 2, 3, 4, 0xAA, 0xBB]));
+        assert_eq!(doc.buffer.read_range(0, 6), vec![1, 2, 3, 4, 0xAA, 0xBB]);
+        assert_eq!(
+            doc.undo_stack.last(),
+            Some(&EditAction::Replace { offset: 4, before: vec![], after: vec![0xAA, 0xBB] }),
+            "only the changed tail is recorded"
+        );
+        doc.undo();
+        assert_eq!(doc.buffer.read_range(0, 10), vec![1, 2, 3, 4]);
+        doc.redo();
+        assert_eq!(doc.buffer.len(), 6);
+
+        // Shrinking in the middle keeps the common prefix and suffix.
+        let mut doc = Document::from_bytes("sample.bin".into(), vec![1, 2, 9, 9, 9, 3]);
+        assert!(doc.replace_contents(&[1, 2, 3]));
+        assert_eq!(doc.buffer.read_range(0, 10), vec![1, 2, 3]);
+        assert_eq!(
+            doc.undo_stack.last(),
+            Some(&EditAction::Replace { offset: 2, before: vec![9, 9, 9], after: vec![] })
+        );
+        doc.undo();
+        assert_eq!(doc.buffer.read_range(0, 10), vec![1, 2, 9, 9, 9, 3]);
+
+        // Same length becomes an ordinary overwrite; an empty file can be filled.
+        let mut doc = Document::from_bytes("sample.bin".into(), vec![1, 2, 3]);
+        doc.replace_contents(&[1, 7, 3]);
+        assert!(matches!(doc.undo_stack.last(), Some(EditAction::Overwrite { offset: 1, .. })));
+        let mut doc = Document::from_bytes("empty.bin".into(), Vec::new());
+        assert!(doc.replace_contents(b"TEST"));
+        assert_eq!(doc.buffer.read_range(0, 4), b"TEST".to_vec());
+    }
+
+    #[test]
+    fn replace_contents_shifts_fields_after_the_change() {
+        let mut doc = Document::from_bytes("sample.bin".into(), vec![0; 8]);
+        doc.add_field(Field { name: "tail".into(), start: 6, end: 7, ..Default::default() });
+        let mut grown = vec![0; 8];
+        grown.splice(2..2, [0xFF; 4]);
+        doc.replace_contents(&grown);
+        assert_eq!((doc.fields[0].start, doc.fields[0].end), (10, 11));
     }
 
     #[test]

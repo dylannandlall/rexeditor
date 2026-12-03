@@ -45,7 +45,8 @@ rexeditor/
             ├── main.rs          # Picks GUI or TUI (`--tui`, or auto-fallback with no DISPLAY/WAYLAND_DISPLAY), eframe launch
             ├── cli.rs           # Shared CLI parser (`rexeditor [--tui] [FILEPATH]... [-o|--offset <HEX_OR_DEC>]`), LaunchOptions, offset helper
             ├── win_console.rs   # Windows: AttachConsole for --help/errors, AllocConsole for --tui in GUI release builds
-            ├── tui/mod.rs       # [tui] TUI state, key/mouse handling, prompts, search polling, OSC 52 copy
+            ├── tui/mod.rs       # [tui] TUI state, key/mouse handling, prompts, search polling
+            ├── tui/clipboard.rs # [tui] copy: clipboard tools (clip.exe/pbcopy/wl-copy/xclip/xsel) → arboard (gui builds) → always OSC 52
             ├── tui/view.rs      # [tui] Layout (auto bytes-per-row), hex view, inspector, field list, help popup
             ├── app.rs           # RexEditorApp: multi-tab workspace, global shortcuts, top menus (File/Edit/View/Help), Search dock, Python console dock, Split/Diff panes, Jump/Notice/Help modals
             ├── hex_viewport.rs  # Virtualized single-pass painter Hex + ASCII viewport, responsive split-pane scaling, mode badge button, context menu
@@ -126,12 +127,17 @@ rexeditor/
 2. **#1 Drag-select auto-scroll:** drag selection is tracked at the viewport level (`update_drag_selection` in `hex_viewport.rs`, egui temp-memory flag keyed by viewport id); holding the pointer within ~1.5 rows of (or past) the top/bottom edge scrolls the `ScrollArea` (speed grows with distance). Drags anchor at `press_origin`.
 3. **#2 + #5 Overlay field styles & visibility:** `Field` now has `border`, `text`, `background` (each `Option<FieldColor>`) and `visible: bool`. New fields default to border only (color rotates per field). Legacy overlay JSON (`color` + `background`) still loads via `FieldRepr` (`color` → `border`). Field Editor has three swatch pickers, each with a "no color" swatch; the field list has a visibility checkbox (persisted). Border is drawn as a box around the range in the GUI and as a colored underline in the TUI.
 4. **#4 Inspector interaction:** removed 📋/Edit buttons; single-click a value copies it, double-click an editable value turns it into a text box (Enter writes, Esc/click-away cancels). Plugin results are click-to-copy.
-5. **#6 Headless mode:** `rexeditor --tui` runs a ratatui terminal UI on `rex-core`; GUI builds fall back to it automatically when Linux has no display. TUI-only build: `cargo build --release -p rex-gui --no-default-features --features tui` (no eframe/winit/X11/Wayland deps; console-subsystem on Windows). TUI has hex/ASCII editing, undo/redo, save/save-as, search, jump, inspector (LE/BE), overlay fields (add/rename/delete/show-hide/cycle border-text-background colors), mouse click/drag (edge auto-scroll)/wheel, multiple files, OSC 52 copy, help popup (`?`). Not yet in TUI: entropy, Python console, plugins, split/diff.
+5. **#6 Headless mode:** `rexeditor --tui` runs a ratatui terminal UI on `rex-core`; GUI builds fall back to it automatically when Linux has no display. TUI-only build: `cargo build --release -p rex-gui --no-default-features --features tui` (no eframe/winit/X11/Wayland deps; console-subsystem on Windows). TUI has hex/ASCII editing, undo/redo, save/save-as, search, jump, inspector (LE/BE), overlay fields (add/rename/delete/show-hide/cycle border-text-background colors), mouse click/drag (edge auto-scroll)/wheel, multiple files, copy to the system clipboard (clipboard tool, else arboard in GUI builds; OSC 52 always sent too, since many terminals such as QTerminal/xfce4-terminal/GNOME Terminal ignore it; tools run in their own process group so xclip/wl-copy keep serving after the terminal closes), help popup (`?`). Not yet in TUI: entropy, Python console, plugins, split/diff.
 
 ### ✅ GUI: Open dialog remembers the last folder
 - `gui_state.rs` (`GuiState`, JSON at `<data dir>/rexedit/gui-state.json`) stores `last_open_dir` / `last_open_file`, recorded on every successful open (dialog, drag-and-drop, CLI).
 - The Open dialog (built-in picker and rfd) starts there if the folder still exists, else the active file's folder, else the cwd.
 - rfd's zenity backend ignores `set_directory`; it only forwards the file name as `--filename`, so the app passes the last opened file path (zenity 4 opens its folder and preselects it; a folder path alone opens the *parent*). Tests never write the real state file (`gui_state_path` is `None` under `cfg(test)`).
+
+### ✅ Python console: reassigning `buffer` + size changes
+- The bridge (`python.rs` BRIDGE script) tracks the object each `buffer_N` refers to (`_installed`). Before every `:apply` and every selection update, `_adopt_reassigned()` picks up `buffer = …`, `buffer_N = …` or `buffers['buffer_N'] = …` (bytes / bytearray / memoryview / list of ints; `str` and `int` are rejected with a clear error, since `bytearray(42)` would mean 42 zero bytes), re-binds the aliases and rebuilds the `selected` memoryviews. Without this, any cursor move silently reset `buffer` to the original object.
+- The GUI applies snapshots with `Document::replace_contents`: it trims the common prefix/suffix, so a same-length change becomes an Overwrite and a size change becomes one `EditAction::Replace` (single undo step; fields shift via delete+insert). The console prints `buffer_N (file): applied, A -> B bytes`.
+- Files over `PYTHON_SNAPSHOT_LIMIT` (32 MiB) give Python only a prefix (`python.truncated`); only same-size edits apply there, otherwise the console shows an error instead of truncating the file.
 
 ---
 

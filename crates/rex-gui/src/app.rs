@@ -52,6 +52,9 @@ pub struct EntropyPanelState {
     worker: Option<EntropyWorker>,
 }
 
+/// Largest prefix of a file handed to the Python console (keeps startup fast).
+const PYTHON_SNAPSHOT_LIMIT: usize = 32 * 1024 * 1024;
+
 pub struct PythonPanelState {
     pub open: bool,
     pub input: String,
@@ -64,6 +67,8 @@ pub struct PythonPanelState {
     pub session: Option<PythonSession>,
     pub starting_rx: Option<Receiver<Result<PythonSession, String>>>,
     pub queued_commands: Vec<String>,
+    /// Per tab: Python only received the first `PYTHON_SNAPSHOT_LIMIT` bytes.
+    pub truncated: Vec<bool>,
 }
 
 impl Default for PythonPanelState {
@@ -78,11 +83,13 @@ impl Default for PythonPanelState {
             output_lines: vec![
                 "Python 3 Binary Analysis Console".into(),
                 "Variables: buffer, selected, selection_start, selection_end, buffers".into(),
-                "Type Python expressions or statements (multi-line blocks ending in ':' are supported). Click 'Apply Buffers' (or type :apply) to write changes back.".into(),
+                "Type Python expressions or statements (multi-line blocks ending in ':' are supported).".into(),
+                "Edit buffer in place or assign a new one (e.g. buffer = buffer + b'TEST'; the size may change), then click 'Apply Buffers' (or type :apply) to write it back.".into(),
             ],
             pending: 0,
             session: None,
             starting_rx: None,
+            truncated: Vec::new(),
             queued_commands: Vec::new(),
         }
     }
@@ -826,12 +833,47 @@ impl RexEditorApp {
             }
         }
         for snap in applied_snapshots {
-            if let Some(tab) = self.tabs.get_mut(snap.index)
-                && let Ok(updated) = fs::read(&snap.path)
-                && updated.len() == tab.doc.buffer.len()
-            {
-                tab.doc.overwrite_bytes(0, &updated);
-                tab.doc.status = "Applied Python buffer changes".into();
+            let Some(tab) = self.tabs.get_mut(snap.index) else {
+                continue;
+            };
+            let name = tab.doc.file_name();
+            let updated = match fs::read(&snap.path) {
+                Ok(bytes) => bytes,
+                Err(err) => {
+                    self.python
+                        .output_lines
+                        .push(format!("Error: could not read buffer_{} back: {err}", snap.index));
+                    continue;
+                }
+            };
+            if self.python.truncated.get(snap.index).copied().unwrap_or(false) {
+                // Python only saw the start of this file; replacing the whole file with
+                // that would cut it off, so only same-size edits of that part apply.
+                if updated.len() != snap.baseline.len() {
+                    self.python.output_lines.push(format!(
+                        "Error: buffer_{} ({name}) is larger than {} MiB, so Python only has its \
+                         first {} MiB. Changing its size isn't supported; it was not applied.",
+                        snap.index,
+                        PYTHON_SNAPSHOT_LIMIT >> 20,
+                        PYTHON_SNAPSHOT_LIMIT >> 20,
+                    ));
+                } else if updated != tab.doc.buffer.read_range(0, updated.len()) {
+                    tab.doc.overwrite_bytes(0, &updated);
+                    tab.doc.status = format!("Applied Python changes to the first {} MiB", PYTHON_SNAPSHOT_LIMIT >> 20);
+                }
+                continue;
+            }
+            let before = tab.doc.buffer.len();
+            if tab.doc.replace_contents(&updated) {
+                let after = tab.doc.buffer.len();
+                let size = if after == before {
+                    format!("{after} bytes")
+                } else {
+                    format!("{before} -> {after} bytes")
+                };
+                self.python
+                    .output_lines
+                    .push(format!("buffer_{} ({name}): applied, {size}", snap.index));
             }
         }
         self.python.pending > 0
@@ -863,8 +905,13 @@ impl RexEditorApp {
                     .into_iter()
                     .map(|r| (r.start(), r.end()))
                     .collect();
-                // Cap Python snapshot size to 32 MiB to keep startup fast
-                let snap_len = tab.doc.buffer.len().min(32 * 1024 * 1024);
+        self.python.truncated = self
+            .tabs
+            .iter()
+            .map(|tab| tab.doc.buffer.len() > PYTHON_SNAPSHOT_LIMIT)
+            .collect();
+                // Cap Python snapshot size to keep startup fast
+                let snap_len = tab.doc.buffer.len().min(PYTHON_SNAPSHOT_LIMIT);
                 PythonDocument {
                     index: idx,
                     bytes: tab.doc.buffer.read_range(0, snap_len),
