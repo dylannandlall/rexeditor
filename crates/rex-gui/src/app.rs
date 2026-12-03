@@ -9,6 +9,7 @@ use std::{
 
 use egui::{Color32, Context, Key, RichText};
 use crate::cli::{LaunchOptions, apply_offset_with_bounds_notice};
+use crate::gui_state::GuiState;
 use crate::file_picker::{FilePicker, PickerOutcome, PickerPurpose, SYSTEM_DIALOG_MIN_HUMAN_TIME};
 use rex_core::{
     ByteColorMode, CopyFormat, Document, SearchMatch, Selection,
@@ -325,6 +326,10 @@ pub struct RexEditorApp {
     file_picker: Option<FilePicker>,
     /// Whether to try the system (rfd) file dialog first.
     system_dialogs: bool,
+    /// Preferences remembered across runs (e.g. the last Open folder).
+    gui_state: GuiState,
+    /// Where `gui_state` is saved; `None` disables saving (tests).
+    gui_state_path: Option<PathBuf>,
 }
 
 impl RexEditorApp {
@@ -345,9 +350,11 @@ impl RexEditorApp {
             status_banner = err.clone();
         }
 
+        let mut opened = Vec::new();
         for path in options.paths {
             match Document::open(path.clone()) {
                 Ok(mut doc) => {
+                    opened.push(path.clone());
                     status_banner = format!("Opened {}", path.display());
                     if let Some(offset) = options.initial_offset {
                         if let Some(warning) = apply_offset_with_bounds_notice(&mut doc, offset) {
@@ -370,7 +377,9 @@ impl RexEditorApp {
             }
         }
 
-        Self {
+        let gui_state_path = (!cfg!(test)).then(GuiState::default_path);
+        let gui_state = gui_state_path.as_deref().map(GuiState::load).unwrap_or_default();
+        let mut app = Self {
             tabs,
             active_tab: 0,
             compare_tab: 1,
@@ -390,7 +399,13 @@ impl RexEditorApp {
             prev_modifiers: egui::Modifiers::NONE,
             file_picker: None,
             system_dialogs: crate::file_picker::system_dialog_available(),
+            gui_state,
+            gui_state_path,
+        };
+        for path in &opened {
+            app.remember_open_dir(path);
         }
+        app
     }
 
     fn effective_compare_tab(&self) -> usize {
@@ -509,11 +524,46 @@ impl RexEditorApp {
             .unwrap_or_else(|| PathBuf::from("/"))
     }
 
+    /// Folder the Open dialog starts in: where the last binary was opened from (remembered
+    /// across runs), else the active file's folder, else the current directory.
+    fn open_start_dir(&self) -> PathBuf {
+        self.gui_state
+            .open_dir()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| self.picker_start_dir())
+    }
+
+    /// Remembers the folder of an opened binary for the next Open dialog.
+    fn remember_open_dir(&mut self, file: &Path) {
+        if self.gui_state.record_open(file)
+            && let Some(path) = &self.gui_state_path
+        {
+            let _ = self.gui_state.save(path);
+        }
+    }
+
     pub fn open_file_dialog(&mut self) {
+        let dir = self.open_start_dir();
+        // rfd's zenity backend ignores set_directory and only passes the file name, as
+        // `--filename`. zenity opens inside the folder of a *file* path given there
+        // (preselecting the file if it exists), so pass the last opened file, else the
+        // active file. The portal backend uses the directory and ignores the name.
+        let zenity_hint = self
+            .gui_state
+            .open_dialog_file_hint()
+            .or_else(|| {
+                let active = self.tabs.get(self.active_tab)?;
+                std::fs::canonicalize(&active.doc.path)
+                    .ok()
+                    .filter(|p| p.parent() == Some(dir.as_path()))
+            })
+            .unwrap_or_else(|| dir.join(""));
         match self.system_dialog(|| {
             // A zenity that fails to start yields an empty list rather than None.
             rfd::FileDialog::new()
                 .set_title("Open Binary File")
+                .set_directory(&dir)
+                .set_file_name(zenity_hint.to_string_lossy())
                 .pick_files()
                 .filter(|paths| !paths.is_empty())
         }) {
@@ -524,7 +574,6 @@ impl RexEditorApp {
             }
             Some(None) => {}
             None => {
-                let dir = self.picker_start_dir();
                 self.file_picker = Some(FilePicker::new(PickerPurpose::OpenBinary, &dir, None));
             }
         }
@@ -561,6 +610,7 @@ impl RexEditorApp {
                 self.tabs.push(DocumentTab::new(doc));
                 self.active_tab = self.tabs.len() - 1;
                 self.status_banner = format!("Opened {}", path.display());
+                self.remember_open_dir(&path);
                 if self.python.open {
                     self.restart_python_session();
                 }
@@ -2423,6 +2473,47 @@ mod tests {
         app.system_dialogs = false;
         app.open_file_dialog();
         assert_eq!(app.file_picker.as_ref().map(|p| p.purpose), Some(PickerPurpose::OpenBinary));
+    }
+
+    #[test]
+    fn open_dialog_starts_where_the_last_file_was_opened_even_after_restart() {
+        let root = std::env::temp_dir().join(format!("rex-lastdir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("firmware")).unwrap();
+        let file = root.join("firmware/boot.img");
+        std::fs::write(&file, [1, 2, 3]).unwrap();
+        let state_path = root.join("state/gui-state.json");
+        let firmware = std::fs::canonicalize(root.join("firmware")).unwrap();
+
+        let mut app = RexEditorApp::new(Vec::new());
+        app.system_dialogs = false;
+        app.gui_state_path = Some(state_path.clone());
+        app.open_path(file.clone());
+        assert_eq!(app.tabs.len(), 1);
+        assert_eq!(GuiState::load(&state_path).last_open_dir.as_deref(), Some(firmware.as_path()));
+
+        // A new session (fresh app) reads the saved state and starts there.
+        let mut restarted = RexEditorApp::new(Vec::new());
+        restarted.system_dialogs = false;
+        restarted.gui_state = GuiState::load(&state_path);
+        restarted.open_file_dialog();
+        let picker = restarted.file_picker.as_ref().expect("built-in picker shown");
+        assert!(
+            crate::paths::expand_path(&picker.input).starts_with(&firmware),
+            "picker starts in {}, got {}",
+            firmware.display(),
+            picker.input
+        );
+
+        // If the remembered folder is gone, fall back instead of failing.
+        std::fs::remove_dir_all(root.join("firmware")).unwrap();
+        let mut gone = RexEditorApp::new(Vec::new());
+        gone.system_dialogs = false;
+        gone.gui_state = GuiState::load(&state_path);
+        gone.open_file_dialog();
+        let picker = gone.file_picker.as_ref().unwrap();
+        assert!(!crate::paths::expand_path(&picker.input).starts_with(&firmware));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

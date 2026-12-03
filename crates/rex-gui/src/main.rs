@@ -18,6 +18,8 @@ mod clipboard;
 #[cfg(feature = "gui")]
 mod file_picker;
 #[cfg(feature = "gui")]
+mod gui_state;
+#[cfg(feature = "gui")]
 mod hex_viewport;
 #[cfg(feature = "gui")]
 mod sidebar;

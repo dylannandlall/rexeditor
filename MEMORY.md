@@ -128,6 +128,11 @@ rexeditor/
 4. **#4 Inspector interaction:** removed 📋/Edit buttons; single-click a value copies it, double-click an editable value turns it into a text box (Enter writes, Esc/click-away cancels). Plugin results are click-to-copy.
 5. **#6 Headless mode:** `rexeditor --tui` runs a ratatui terminal UI on `rex-core`; GUI builds fall back to it automatically when Linux has no display. TUI-only build: `cargo build --release -p rex-gui --no-default-features --features tui` (no eframe/winit/X11/Wayland deps; console-subsystem on Windows). TUI has hex/ASCII editing, undo/redo, save/save-as, search, jump, inspector (LE/BE), overlay fields (add/rename/delete/show-hide/cycle border-text-background colors), mouse click/drag (edge auto-scroll)/wheel, multiple files, OSC 52 copy, help popup (`?`). Not yet in TUI: entropy, Python console, plugins, split/diff.
 
+### ✅ GUI: Open dialog remembers the last folder
+- `gui_state.rs` (`GuiState`, JSON at `<data dir>/rexedit/gui-state.json`) stores `last_open_dir` / `last_open_file`, recorded on every successful open (dialog, drag-and-drop, CLI).
+- The Open dialog (built-in picker and rfd) starts there if the folder still exists, else the active file's folder, else the cwd.
+- rfd's zenity backend ignores `set_directory`; it only forwards the file name as `--filename`, so the app passes the last opened file path (zenity 4 opens its folder and preselects it; a folder path alone opens the *parent*). Tests never write the real state file (`gui_state_path` is `None` under `cfg(test)`).
+
 ---
 
 ## 4. Future Milestones to Undertake
