@@ -476,16 +476,25 @@ fn render_hex(frame: &mut Frame, app: &App, tab: &Tab, layout: &FrameLayout) {
                 if doc.end_slot_active() && offset + count == doc.buffer.len() && count < bpr {
                     let end = offset + count;
                     let on_end = cursor == Some(end);
-                    let cursor_style = Style::new().add_modifier(Modifier::REVERSED | Modifier::BOLD);
+                    let cursor_style =
+                        Style::new().add_modifier(Modifier::REVERSED | Modifier::BOLD);
                     let dim = Style::new().fg(Color::DarkGray);
                     let (hex_style, ascii_style) = match (on_end, tab.column) {
-                        (true, Column::Hex) => (cursor_style, dim.add_modifier(Modifier::UNDERLINED)),
-                        (true, Column::Ascii) => (dim.add_modifier(Modifier::UNDERLINED), cursor_style),
+                        (true, Column::Hex) => {
+                            (cursor_style, dim.add_modifier(Modifier::UNDERLINED))
+                        }
+                        (true, Column::Ascii) => {
+                            (dim.add_modifier(Modifier::UNDERLINED), cursor_style)
+                        }
                         (false, _) => (dim, dim),
                     };
                     let label = match pending {
                         Some((p, hi)) if p == end => {
-                            if upper { format!("{hi:X}_") } else { format!("{hi:x}_") }
+                            if upper {
+                                format!("{hi:X}_")
+                            } else {
+                                format!("{hi:x}_")
+                            }
                         }
                         _ => "__".to_string(),
                     };
@@ -894,9 +903,9 @@ fn render_hint(frame: &mut Frame, app: &App, area: Rect) {
     } else if app.focus == Focus::Fields {
         "↑↓ choose  Space show/hide  b/t/c border/text/bg color (B/T/C back)  Enter select  r rename  d delete  Esc back"
     } else if app.tab().is_some_and(|t| t.doc.edit_mode) {
-        "type hex/ASCII  Tab column  i overwrite/insert  End/→ past last byte to append (insert)  Del delete  Ctrl+Z undo  Ctrl+S save  Esc view mode"
+        "type hex/ASCII  Tab column  i overwrite/insert  End/→ append (insert)  Del delete  Ctrl+Z undo  Ctrl+S save  Alt+S save as  q quit (hex)  Esc view mode"
     } else {
-        "i edit  v select  / search  n/N next  : jump  y copy  a add field  f fields  e endian  ? help  q quit"
+        "i edit  v select  / search  n/N next  : jump  y copy  a add field  f fields  S save as  ? help  q quit"
     };
     frame.render_widget(
         Paragraph::new(Span::styled(hint, Style::new().fg(Color::DarkGray))),
@@ -927,7 +936,10 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
         &[
             ("i", "View -> Overwrite, then switch Overwrite / Insert"),
             ("Insert", "Insert mode, or switch Overwrite / Insert"),
-            ("End, G (insert)", "Cursor after the last byte, to append bytes"),
+            (
+                "End, G (insert)",
+                "Cursor after the last byte, to append bytes",
+            ),
             ("Esc", "Back to View Mode"),
             ("Tab", "Switch Hex / ASCII column"),
             ("Del / Backspace", "Delete selected bytes (edit mode)"),
@@ -937,7 +949,11 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
             ),
             ("u / Ctrl+Z", "Undo"),
             ("Ctrl+Y / Ctrl+R", "Redo"),
-            ("Ctrl+S / S", "Save / Save as"),
+            ("Ctrl+S", "Save"),
+            (
+                "Alt+S, S (view)",
+                "Save as (Ctrl+Shift+S too, in terminals with the kitty keyboard protocol)",
+            ),
         ],
     ),
     (
@@ -973,7 +989,10 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
             ("o or Ctrl+O", "Open file"),
             ("Alt+Left/Right", "Previous / next file"),
             ("Ctrl+W", "Close file"),
-            ("q or Ctrl+Q", "Quit"),
+            (
+                "q or Ctrl+Q",
+                "Quit (q also works in edit mode's hex column)",
+            ),
         ],
     ),
 ];
@@ -1259,18 +1278,28 @@ mod tests {
         let cell = hex_cell(&app, &buf, 0, 3);
         assert_eq!(cell.symbol(), " ", "no end cell outside Insert mode");
 
-        app.tabs[0].doc.set_edit_mode(Some(rex_core::EditKind::Insert));
+        app.tabs[0]
+            .doc
+            .set_edit_mode(Some(rex_core::EditKind::Insert));
         app.tabs[0].doc.select_offset(3, false);
         let buf = draw(&mut app, 120, 12);
         let cell = hex_cell(&app, &buf, 0, 3);
         assert_eq!(cell.symbol(), "_");
-        assert!(cell.modifier.contains(Modifier::REVERSED), "cursor on the end cell");
+        assert!(
+            cell.modifier.contains(Modifier::REVERSED),
+            "cursor on the end cell"
+        );
         let text = screen_text(&buf).join("\n");
-        assert!(text.contains("(end of file)"), "inspector explains the position");
+        assert!(
+            text.contains("(end of file)"),
+            "inspector explains the position"
+        );
 
         // A full last row gets an extra row for the end position.
         let mut app = app_with(vec![0x41; 16]);
-        app.tabs[0].doc.set_edit_mode(Some(rex_core::EditKind::Insert));
+        app.tabs[0]
+            .doc
+            .set_edit_mode(Some(rex_core::EditKind::Insert));
         app.tabs[0].doc.select_offset(16, false);
         let buf = draw(&mut app, 120, 12);
         assert_eq!(hex_cell(&app, &buf, 1, 0).symbol(), "_");
