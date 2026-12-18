@@ -139,6 +139,11 @@ rexeditor/
 - The GUI applies snapshots with `Document::replace_contents`: it trims the common prefix/suffix, so a same-length change becomes an Overwrite and a size change becomes one `EditAction::Replace` (single undo step; fields shift via delete+insert). The console prints `buffer_N (file): applied, A -> B bytes`.
 - Files over `PYTHON_SNAPSHOT_LIMIT` (32 MiB) give Python only a prefix (`python.truncated`); only same-size edits apply there, otherwise the console shows an error instead of truncating the file.
 
+### ✅ TUI: Save As keys and `q` in edit mode
+- Most terminals send Ctrl+S and Ctrl+Shift+S as the same byte (0x13), so Ctrl+Shift+S used to arrive as Ctrl+S (plain Save). Save As is now **Alt+S** in every mode (plus `S` in View mode), shown in the hint line.
+- At startup the TUI enables the kitty keyboard protocol (`DISAMBIGUATE_ESCAPE_CODES`) when `supports_keyboard_enhancement()` says the terminal has it (kitty, WezTerm, foot, Ghostty, Alacritty), so Ctrl+Shift+S also opens Save As there. The flags are popped on exit and from a panic hook. Verified with a pty-based kitty emulator; tmux/QTerminal-style terminals are unaffected.
+- `q` quits from the hex column in Overwrite/Insert mode too (it isn't a hex digit); in the ASCII column it stays a typeable letter. Ctrl+Q quits from anywhere.
+
 ---
 
 ## 4. Future Milestones to Undertake

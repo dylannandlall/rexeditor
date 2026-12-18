@@ -228,7 +228,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn tool_success_depends_on_exit_status() {
-        assert!(run_tool(&tool("ok", "true", &[]), "x"));
+        // The stand-in must read stdin like a real clipboard tool: `true` exits without
+        // reading, so writing to it can fail with a broken pipe depending on timing.
+        assert!(run_tool(&tool("ok", "cat", &[]), "x"));
         assert!(!run_tool(&tool("fails", "false", &[]), "x"));
         assert!(!run_tool(
             &tool("missing", "rexeditor-no-such-tool", &[]),

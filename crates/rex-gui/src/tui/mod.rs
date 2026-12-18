@@ -17,6 +17,7 @@ use std::time::Duration;
 use ratatui::crossterm::event::{
     self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
     Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+    PopKeyboardEnhancementFlags,
 };
 use ratatui::crossterm::execute;
 use ratatui::layout::{Position, Rect};
@@ -364,10 +365,50 @@ pub fn run(options: LaunchOptions) -> io::Result<()> {
     let mut app = App::new(options);
     let mut terminal = ratatui::try_init()?;
     let setup = execute!(io::stdout(), EnableMouseCapture, EnableBracketedPaste);
+    let enhanced = enable_keyboard_enhancement();
     let result = setup.and_then(|()| app.event_loop(&mut terminal));
+    if enhanced {
+        let _ = execute!(io::stdout(), PopKeyboardEnhancementFlags);
+    }
     let _ = execute!(io::stdout(), DisableBracketedPaste, DisableMouseCapture);
     ratatui::restore();
     result
+}
+
+/// Asks the terminal to report modifiers unambiguously (the kitty keyboard protocol), so
+/// Ctrl+Shift+S can be told apart from Ctrl+S. Most terminals send both as the same byte;
+/// those that support the protocol include kitty, WezTerm, foot, Ghostty and Alacritty.
+/// Terminals without it keep working as before (Alt+S is Save As everywhere). The flags
+/// are popped again on exit and on panic. Returns whether they were pushed.
+fn enable_keyboard_enhancement() -> bool {
+    use ratatui::crossterm::event::{KeyboardEnhancementFlags, PushKeyboardEnhancementFlags};
+    let supported = ratatui::crossterm::terminal::supports_keyboard_enhancement().unwrap_or(false);
+    if !supported
+        || execute!(
+            io::stdout(),
+            PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+        )
+        .is_err()
+    {
+        return false;
+    }
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let _ = execute!(io::stdout(), PopKeyboardEnhancementFlags);
+        previous(info);
+    }));
+    true
+}
+
+/// Save As shortcuts: Alt+S (works in every terminal) and Ctrl+Shift+S (only where the
+/// terminal reports Shift with Ctrl, see `enable_keyboard_enhancement`).
+fn is_save_as_key(key: &KeyEvent) -> bool {
+    let m = key.modifiers;
+    let s_key = matches!(key.code, KeyCode::Char('s' | 'S'));
+    let alt_s = m.contains(KeyModifiers::ALT) && !m.contains(KeyModifiers::CONTROL);
+    let ctrl_shift_s = m.contains(KeyModifiers::CONTROL)
+        && (m.contains(KeyModifiers::SHIFT) || key.code == KeyCode::Char('S'));
+    s_key && (alt_s || ctrl_shift_s)
 }
 
 impl App {
@@ -551,6 +592,10 @@ impl App {
         }
 
         // Global shortcuts (work in every mode).
+        if is_save_as_key(&key) {
+            self.open_save_as_prompt();
+            return;
+        }
         if ctrl {
             let handled = match key.code {
                 KeyCode::Char('q') => {
@@ -692,6 +737,9 @@ impl App {
             KeyCode::Backspace | KeyCode::Delete if edit_mode => tab.doc.delete_selected_bytes(),
             // Chords like Alt+q or Ctrl+x are never typed text.
             KeyCode::Char(_) if ctrl || key.modifiers.contains(KeyModifiers::ALT) => {}
+            // `q` is not a hex digit, so it can quit from the hex column in every mode
+            // (the ASCII column needs it as a typeable letter; Ctrl+Q quits from anywhere).
+            KeyCode::Char('q') if edit_mode && tab.column == Column::Hex => self.request_quit(),
             KeyCode::Char(ch) if edit_mode => match tab.column {
                 Column::Hex => {
                     if let Some(nibble) = ch.to_digit(16) {
@@ -760,10 +808,7 @@ impl App {
             }
             ':' => self.open_prompt(PromptKind::Jump, String::new()),
             'o' => self.open_prompt(PromptKind::Open, String::new()),
-            'S' => {
-                let p = tab.doc.path.display().to_string();
-                self.open_prompt(PromptKind::SaveAs, p);
-            }
+            'S' => self.open_save_as_prompt(),
             'a' => {
                 let name = format!("field_{}", tab.doc.fields.len() + 1);
                 self.open_prompt(PromptKind::AddField, name);
@@ -883,6 +928,16 @@ impl App {
         {
             tab.doc.status = format!("Could not save overlay: {err}");
         }
+    }
+
+    /// Opens the Save As prompt, pre-filled with the current file's path.
+    fn open_save_as_prompt(&mut self) {
+        let Some(tab) = self.tabs.get(self.active) else {
+            self.set_status("Open a file first (o)");
+            return;
+        };
+        let path = tab.doc.path.display().to_string();
+        self.open_prompt(PromptKind::SaveAs, path);
     }
 
     fn open_prompt(&mut self, kind: PromptKind, initial: String) {
@@ -1687,7 +1742,11 @@ mod tests {
         type_str(&mut app, "i");
         assert_eq!(mode(&app), (true, rex_core::EditKind::Insert));
         type_str(&mut app, "i");
-        assert_eq!(mode(&app), (true, rex_core::EditKind::Overwrite), "never back to View");
+        assert_eq!(
+            mode(&app),
+            (true, rex_core::EditKind::Overwrite),
+            "never back to View"
+        );
         app.handle_key(key(KeyCode::Esc));
         assert!(!mode(&app).0);
     }
@@ -1697,12 +1756,20 @@ mod tests {
         let mut app = app_with(vec![0x11, 0x22]);
         type_str(&mut app, "ii");
         app.handle_key(KeyEvent::new(KeyCode::End, KeyModifiers::CONTROL));
-        assert_eq!(app.tab().unwrap().doc.selection.unwrap().cursor, 2, "end-of-file position");
+        assert_eq!(
+            app.tab().unwrap().doc.selection.unwrap().cursor,
+            2,
+            "end-of-file position"
+        );
         type_str(&mut app, "aabb");
         let doc = &app.tab().unwrap().doc;
         assert_eq!(doc.buffer.read_range(0, 4), vec![0x11, 0x22, 0xAA, 0xBB]);
         app.handle_key(key(KeyCode::Esc));
-        assert_eq!(app.tab().unwrap().doc.selection.unwrap().cursor, 3, "back on the last byte");
+        assert_eq!(
+            app.tab().unwrap().doc.selection.unwrap().cursor,
+            3,
+            "back on the last byte"
+        );
     }
 
     #[test]
@@ -1730,13 +1797,20 @@ mod tests {
         app.handle_key(ctrl_h);
         assert_eq!(app.prompt.as_ref().unwrap().input.text, "/tmp/ab");
         app.handle_key(key(KeyCode::Backspace));
-        assert_eq!(app.prompt.as_ref().unwrap().input.text, "/tmp/a", "DEL still works");
+        assert_eq!(
+            app.prompt.as_ref().unwrap().input.text,
+            "/tmp/a",
+            "DEL still works"
+        );
         app.handle_key(key(KeyCode::Esc));
 
         // Edit mode: deletes the selected byte, same as Backspace.
         type_str(&mut app, "i");
         app.handle_key(ctrl_h);
-        assert_eq!(app.tab().unwrap().doc.buffer.read_range(0, 2), vec![0x22, 0x33]);
+        assert_eq!(
+            app.tab().unwrap().doc.buffer.read_range(0, 2),
+            vec![0x22, 0x33]
+        );
     }
 
     #[test]
@@ -1747,6 +1821,101 @@ mod tests {
         assert_eq!(lib, "Copied 1 byte(s) as ASCII to the clipboard");
         let osc = copy_status(2, "hex", &clipboard::Copied::TerminalOnly);
         assert!(osc.contains("OSC 52") && osc.contains("xclip"), "{osc}");
+    }
+
+    #[test]
+    fn alt_s_and_ctrl_shift_s_open_save_as_in_any_mode() {
+        let alt_s = KeyEvent::new(KeyCode::Char('s'), KeyModifiers::ALT);
+        let ctrl_shift_s = KeyEvent::new(
+            KeyCode::Char('S'),
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        );
+        let ctrl_s = KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL);
+        assert!(is_save_as_key(&alt_s));
+        assert!(is_save_as_key(&ctrl_shift_s));
+        assert!(is_save_as_key(&KeyEvent::new(
+            KeyCode::Char('s'),
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT
+        )));
+        assert!(!is_save_as_key(&ctrl_s), "Ctrl+S stays plain Save");
+
+        for setup in ["", "i", "ii"] {
+            let mut app = app_with(vec![1, 2, 3]);
+            type_str(&mut app, setup);
+            app.handle_key(alt_s);
+            let prompt = app.prompt.as_ref().expect("Save As prompt");
+            assert_eq!(prompt.kind, PromptKind::SaveAs, "mode setup {setup:?}");
+            assert_eq!(
+                prompt.input.text, "t.bin",
+                "pre-filled with the current path"
+            );
+            app.handle_key(key(KeyCode::Esc));
+        }
+        // Capital S still works in View mode.
+        let mut app = app_with(vec![1]);
+        type_str(&mut app, "S");
+        assert_eq!(
+            app.prompt.as_ref().map(|p| p.kind),
+            Some(PromptKind::SaveAs)
+        );
+    }
+
+    #[test]
+    fn save_as_writes_a_new_file_and_switches_to_it() {
+        let dir = std::env::temp_dir().join(format!("rex-tui-saveas-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let original = dir.join("orig.bin");
+        std::fs::write(&original, [1, 2, 3]).unwrap();
+        let mut app = App::new(LaunchOptions {
+            paths: vec![original.clone()],
+            ..Default::default()
+        });
+        app.prepare_frame(Rect::new(0, 0, 120, 30));
+        type_str(&mut app, "i");
+        type_str(&mut app, "ff");
+        app.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::ALT));
+        // Replace the pre-filled path with a new name.
+        app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        let copy = dir.join("copy.bin");
+        type_str(&mut app, &copy.display().to_string());
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(std::fs::read(&copy).unwrap(), [0xFF, 2, 3]);
+        assert_eq!(
+            std::fs::read(&original).unwrap(),
+            [1, 2, 3],
+            "original untouched"
+        );
+        assert_eq!(
+            app.tab().unwrap().doc.path,
+            copy,
+            "the tab now edits the new file"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn q_quits_from_the_hex_column_in_edit_modes_but_types_in_ascii() {
+        for setup in ["i", "ii"] {
+            let mut app = app_with(vec![0; 4]);
+            type_str(&mut app, setup);
+            type_str(&mut app, "q");
+            assert!(app.should_quit, "q quits in mode setup {setup:?}");
+        }
+        // Unsaved changes still ask first.
+        let mut app = app_with(vec![0; 4]);
+        type_str(&mut app, "i1f");
+        type_str(&mut app, "q");
+        assert!(!app.should_quit);
+        type_str(&mut app, "q");
+        assert!(app.should_quit);
+        // In the ASCII column q is a letter.
+        let mut app = app_with(vec![0; 4]);
+        type_str(&mut app, "i");
+        app.handle_key(key(KeyCode::Tab));
+        type_str(&mut app, "q");
+        assert!(!app.should_quit);
+        assert_eq!(app.tab().unwrap().doc.buffer.get(0), Some(b'q'));
     }
 
     #[test]
