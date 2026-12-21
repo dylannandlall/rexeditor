@@ -1,0 +1,212 @@
+:root {
+	--row-h: 20px;
+	--offset-fg: var(--vscode-editorLineNumber-foreground, #6e7681);
+	--secondary-fg: var(--vscode-terminal-ansiCyan, #29b8db);
+	--modified-fg: var(--vscode-terminal-ansiBrightRed, #f14c4c);
+	/* rexeditor's TUI selection (38,79,120) and search (110,90,20) colors as fallbacks. */
+	--sel-bg: var(--vscode-editor-selectionBackground, rgb(38, 79, 120));
+	--match-bg: var(--vscode-editor-findMatchHighlightBackground, rgba(110, 90, 20, 0.8));
+	--cursor-bg: var(--vscode-editorCursor-foreground, #aeafad);
+	--cursor-fg: var(--vscode-editor-background, #1e1e1e);
+	--border: var(--vscode-panel-border, rgba(128, 128, 128, 0.35));
+}
+
+html,
+body {
+	height: 100%;
+	margin: 0;
+	padding: 0;
+	overflow: hidden;
+}
+
+body {
+	color: var(--vscode-editor-foreground);
+	background: var(--vscode-editor-background);
+	font-family: var(--vscode-editor-font-family, monospace);
+	font-size: var(--vscode-editor-font-size, 13px);
+	user-select: none;
+}
+
+#app {
+	display: flex;
+	flex-direction: column;
+	height: 100vh;
+}
+
+#header {
+	white-space: pre;
+	overflow: hidden;
+	color: var(--offset-fg);
+	padding: 4px 8px 2px 8px;
+	height: var(--row-h);
+	border-bottom: 1px solid var(--border);
+	line-height: var(--row-h);
+}
+
+#main {
+	flex: 1;
+	display: flex;
+	min-height: 0;
+}
+
+#scroller {
+	flex: 1;
+	overflow-y: auto;
+	overflow-x: auto;
+	outline: none;
+	position: relative;
+}
+
+#rows {
+	position: sticky;
+	top: 0;
+	padding: 0 8px;
+	white-space: pre;
+}
+
+.row {
+	height: var(--row-h);
+	line-height: var(--row-h);
+}
+
+.off {
+	color: var(--offset-fg);
+	margin-right: 1.5ch;
+}
+
+.hex .b {
+	padding: 0 0.5ch;
+}
+
+.hex .b.gap {
+	margin-right: 1ch;
+}
+
+.asc {
+	margin-left: 1.5ch;
+	padding-left: 1.5ch;
+	border-left: 1px solid var(--border);
+}
+
+.asc.nb {
+	border-left-color: transparent;
+}
+
+.sel {
+	background: var(--sel-bg);
+}
+
+.match {
+	background: var(--match-bg);
+}
+
+.cur {
+	background: var(--cursor-bg);
+	color: var(--cursor-fg) !important;
+}
+
+.cur2 {
+	outline: 1px solid var(--cursor-bg);
+	outline-offset: -1px;
+}
+
+.pending {
+	text-decoration: underline;
+	color: var(--modified-fg);
+}
+
+.missing,
+.empty {
+	color: var(--offset-fg);
+}
+
+/* Byte-class coloring, matching rexeditor's "byte classes" mode. */
+.z { color: var(--offset-fg); }
+.p { color: var(--secondary-fg); }
+.c { color: var(--modified-fg); }
+
+#inspector {
+	width: 30ch;
+	flex: none;
+	border-left: 1px solid var(--border);
+	padding: 4px 8px;
+	overflow-y: auto;
+	white-space: pre;
+	line-height: var(--row-h);
+}
+
+#inspector[hidden] {
+	display: none;
+}
+
+#inspector .title {
+	color: var(--offset-fg);
+}
+
+#inspector .k {
+	color: var(--offset-fg);
+	display: inline-block;
+	width: 6ch;
+}
+
+#prompt {
+	display: flex;
+	gap: 1ch;
+	align-items: center;
+	padding: 3px 8px;
+	border-top: 1px solid var(--border);
+}
+
+#prompt[hidden] {
+	display: none;
+}
+
+#prompt input {
+	flex: 1;
+	font: inherit;
+	color: var(--vscode-input-foreground);
+	background: var(--vscode-input-background);
+	border: 1px solid var(--vscode-focusBorder, var(--border));
+	padding: 2px 4px;
+	outline: none;
+}
+
+#status {
+	display: flex;
+	gap: 2ch;
+	padding: 2px 8px;
+	border-top: 1px solid var(--border);
+	white-space: pre;
+	line-height: var(--row-h);
+	overflow: hidden;
+}
+
+#status-mode {
+	font-weight: bold;
+	padding: 0 1ch;
+}
+
+#status-mode.view { color: var(--offset-fg); }
+#status-mode.overwrite { color: var(--vscode-editor-background); background: var(--secondary-fg); }
+#status-mode.insert { color: var(--vscode-editor-background); background: var(--modified-fg); }
+
+#status-msg {
+	color: var(--offset-fg);
+	overflow: hidden;
+	text-overflow: ellipsis;
+}
+
+#help {
+	position: absolute;
+	inset: 24px 10%;
+	background: var(--vscode-editorWidget-background, var(--vscode-editor-background));
+	border: 1px solid var(--border);
+	padding: 12px 16px;
+	overflow: auto;
+	white-space: pre;
+	box-shadow: 0 4px 16px rgba(0, 0, 0, 0.4);
+}
+
+#help[hidden] {
+	display: none;
+}
