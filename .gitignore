@@ -2,3 +2,7 @@
 *.old.exe
 # Dependencies downloaded for offline builds (`cargo vendor`)
 /vendor/
+# VS Code extension build output and dependencies
+/vscode-extension/node_modules/
+/vscode-extension/out/
+/vscode-extension/*.vsix

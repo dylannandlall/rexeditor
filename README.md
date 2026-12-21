@@ -81,6 +81,17 @@ The terminal UI shares the engine and overlay files with the GUI:
 Press `?` inside the TUI for every keybinding. The entropy view, Python console, inspector
 plugins and split/diff view are GUI-only for now.
 
+### VS Code extension
+
+[`vscode-extension/`](vscode-extension/README.md) is a lightweight hex editor for VS Code, for quick
+byte patches without leaving the editor. Open any file with **Open in rexeditor Hex Editor** (or
+**Reopen Editor With...**) to view it as offset / hex / ASCII, overwrite bytes, and insert bytes,
+with VS Code's undo/redo, Save / Save As and Revert. It uses the TUI's keys (`i` for
+Overwrite/Insert, `:` to jump, `/` to search) and includes a small Data Inspector. It's pure
+TypeScript and doesn't need the rexeditor binary; the entropy view, Python console and overlays
+stay in the app. Build it with `npm install`, `npm test` and `npx @vscode/vsce package` in that
+folder, then install the `.vsix` with **Extensions: Install from VSIX...**.
+
 ---
 
 ## Building
@@ -201,6 +212,7 @@ terminal-only binary to run the TUI inside an existing terminal.
 ```text
 rexeditor/
 ├── Cargo.toml                   # Workspace manifest
+├── vscode-extension/            # Lightweight VS Code hex editor (TypeScript, see its README)
 └── crates/
     ├── rex-core/                # Headless binary engine (shared by GUI and TUI)
     │   └── src/
