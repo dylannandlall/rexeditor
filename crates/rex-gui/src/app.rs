@@ -4,7 +4,7 @@ use std::{
     path::{Path, PathBuf},
     sync::mpsc::{self, Receiver},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use egui::{Color32, Context, Key, RichText};
@@ -51,6 +51,18 @@ pub struct EntropyPanelState {
     pub scanned: usize,
     pub total: usize,
     worker: Option<EntropyWorker>,
+}
+
+/// A system file dialog open on a background thread (see `start_system_dialog`).
+struct PendingDialog {
+    purpose: PickerPurpose,
+    /// Tab that was active when the dialog opened; Save As and overlay actions apply to it.
+    tab: usize,
+    /// Where the built-in picker starts if the system dialog turns out to be unavailable.
+    dir: PathBuf,
+    file_name: Option<String>,
+    started: Instant,
+    rx: Receiver<Vec<PathBuf>>,
 }
 
 /// Largest prefix of a file handed to the Python console (keeps startup fast).
@@ -336,6 +348,8 @@ pub struct RexEditorApp {
     file_picker: Option<FilePicker>,
     /// Whether to try the system (rfd) file dialog first.
     system_dialogs: bool,
+    /// A system file dialog that is open on a background thread.
+    pending_dialog: Option<PendingDialog>,
     /// Preferences remembered across runs (e.g. the last Open folder).
     gui_state: GuiState,
     /// Where `gui_state` is saved; `None` disables saving (tests).
@@ -409,6 +423,7 @@ impl RexEditorApp {
             prev_modifiers: egui::Modifiers::NONE,
             file_picker: None,
             system_dialogs: crate::file_picker::system_dialog_available(),
+            pending_dialog: None,
             gui_state,
             gui_state_path,
         };
@@ -507,20 +522,90 @@ impl RexEditorApp {
         }
     }
 
-    /// Runs a system file dialog. Returns `None` when no dialog could be shown, so the
-    /// caller should use the built-in picker. `rfd` reports a missing dialog backend the
-    /// same way as Cancel, so an answer faster than a person could give counts as missing.
-    fn system_dialog<T>(&mut self, run: impl FnOnce() -> Option<T>) -> Option<Option<T>> {
+    /// Shows a system file dialog without blocking the UI thread, falling back to the
+    /// built-in picker (started in `dir`, pre-filled with `file_name`) when no system dialog
+    /// is available.
+    ///
+    /// The dialog runs on its own thread: while it is open the window keeps handling
+    /// compositor events. A blocked UI thread lets the Wayland compositor's event queue
+    /// overflow, and WSLg then drops the connection ("Broken pipe", os error 32).
+    /// `run` returns the chosen paths, or none for Cancel. `rfd` reports a missing dialog
+    /// backend the same way as Cancel, so an empty answer faster than a person could give
+    /// counts as "no dialog" and switches to the built-in picker.
+    fn start_system_dialog(
+        &mut self,
+        ctx: &Context,
+        purpose: PickerPurpose,
+        dir: PathBuf,
+        file_name: Option<String>,
+        run: impl FnOnce() -> Vec<PathBuf> + Send + 'static,
+    ) {
+        if self.pending_dialog.is_some() || self.file_picker.is_some() {
+            self.status_banner = "A file dialog is already open".into();
+            return;
+        }
+        let tab = self.active_tab;
         if !self.system_dialogs {
-            return None;
+            self.file_picker = Some(FilePicker::new(purpose, &dir, file_name.as_deref()));
+            return;
         }
-        let started = std::time::Instant::now();
-        let result = run();
-        if result.is_none() && started.elapsed() < SYSTEM_DIALOG_MIN_HUMAN_TIME {
-            self.system_dialogs = false;
-            return None;
+        let (tx, rx) = mpsc::channel();
+        let pending = PendingDialog {
+            purpose,
+            tab,
+            dir,
+            file_name,
+            started: Instant::now(),
+            rx,
+        };
+        if cfg!(target_os = "macos") {
+            // macOS file dialogs must run on the main thread.
+            let _ = tx.send(run());
+        } else {
+            let ctx = ctx.clone();
+            thread::spawn(move || {
+                let _ = tx.send(run());
+                ctx.request_repaint();
+            });
+            self.status_banner = "Waiting for the file dialog...".into();
         }
-        Some(result)
+        self.pending_dialog = Some(pending);
+        self.poll_system_dialog();
+    }
+
+    /// Handles the answer of a pending system file dialog, if it has arrived.
+    fn poll_system_dialog(&mut self) {
+        let Some(pending) = &self.pending_dialog else {
+            return;
+        };
+        let paths = match pending.rx.try_recv() {
+            Ok(paths) => paths,
+            Err(mpsc::TryRecvError::Empty) => return,
+            // The dialog thread panicked: treat it like a missing dialog.
+            Err(mpsc::TryRecvError::Disconnected) => Vec::new(),
+        };
+        let pending = self.pending_dialog.take().expect("checked above");
+        if self.status_banner.starts_with("Waiting for the file dialog") {
+            self.status_banner.clear();
+        }
+        if paths.is_empty() {
+            if pending.started.elapsed() < SYSTEM_DIALOG_MIN_HUMAN_TIME {
+                self.system_dialogs = false;
+                self.file_picker = Some(FilePicker::new(
+                    pending.purpose,
+                    &pending.dir,
+                    pending.file_name.as_deref(),
+                ));
+            }
+            return;
+        }
+        if pending.purpose == PickerPurpose::OpenBinary {
+            for path in paths {
+                self.open_path(path);
+            }
+        } else if let Some(path) = paths.into_iter().next() {
+            self.apply_picked_file_to(pending.tab, pending.purpose, path);
+        }
     }
 
     /// Folder the built-in picker starts in: the active file's folder, else the
@@ -552,7 +637,7 @@ impl RexEditorApp {
         }
     }
 
-    pub fn open_file_dialog(&mut self) {
+    pub fn open_file_dialog(&mut self, ctx: &Context) {
         let dir = self.open_start_dir();
         // rfd's zenity backend ignores set_directory and only passes the file name, as
         // `--filename`. zenity opens inside the folder of a *file* path given there
@@ -568,34 +653,31 @@ impl RexEditorApp {
                     .filter(|p| p.parent() == Some(dir.as_path()))
             })
             .unwrap_or_else(|| dir.join(""));
-        match self.system_dialog(|| {
-            // A zenity that fails to start yields an empty list rather than None.
+        let start = dir.clone();
+        self.start_system_dialog(ctx, PickerPurpose::OpenBinary, dir, None, move || {
+            // A zenity that fails to start yields an empty list, the same as Cancel.
             rfd::FileDialog::new()
                 .set_title("Open Binary File")
-                .set_directory(&dir)
+                .set_directory(&start)
                 .set_file_name(zenity_hint.to_string_lossy())
                 .pick_files()
-                .filter(|paths| !paths.is_empty())
-        }) {
-            Some(Some(paths)) => {
-                for path in paths {
-                    self.open_path(path);
-                }
-            }
-            Some(None) => {}
-            None => {
-                self.file_picker = Some(FilePicker::new(PickerPurpose::OpenBinary, &dir, None));
-            }
-        }
+                .unwrap_or_default()
+        });
     }
 
-    /// Carries out the action the built-in picker was opened for.
+    /// Carries out the action the built-in picker was opened for, on the active tab.
     fn apply_picked_file(&mut self, purpose: PickerPurpose, path: PathBuf) {
+        self.apply_picked_file_to(self.active_tab, purpose, path);
+    }
+
+    /// Carries out a file dialog's action on tab `tab_index` (the tab that was active when
+    /// the dialog opened).
+    fn apply_picked_file_to(&mut self, tab_index: usize, purpose: PickerPurpose, path: PathBuf) {
         if purpose == PickerPurpose::OpenBinary {
             self.open_path(path);
             return;
         }
-        let Some(tab) = self.tabs.get_mut(self.active_tab) else {
+        let Some(tab) = self.tabs.get_mut(tab_index) else {
             return;
         };
         match purpose {
@@ -636,7 +718,7 @@ impl RexEditorApp {
         }
     }
 
-    fn save_active(&mut self, save_as: bool) {
+    fn save_active(&mut self, ctx: &Context, save_as: bool) {
         let Some(tab) = self.tabs.get_mut(self.active_tab) else {
             return;
         };
@@ -647,59 +729,46 @@ impl RexEditorApp {
             return;
         }
         let name = tab.doc.file_name();
-        let chosen = self.system_dialog(|| {
+        let dir = self.picker_start_dir();
+        let dialog_name = name.clone();
+        self.start_system_dialog(ctx, PickerPurpose::SaveBinaryAs, dir, Some(name), move || {
             rfd::FileDialog::new()
                 .set_title("Save Binary As")
-                .set_file_name(&name)
+                .set_file_name(&dialog_name)
                 .save_file()
+                .into_iter()
+                .collect()
         });
-        match chosen {
-            Some(Some(path)) => self.apply_picked_file(PickerPurpose::SaveBinaryAs, path),
-            Some(None) => {}
-            None => {
-                let dir = self.picker_start_dir();
-                self.file_picker =
-                    Some(FilePicker::new(PickerPurpose::SaveBinaryAs, &dir, Some(&name)));
-            }
-        }
     }
 
-    fn load_schema_dialog(&mut self) {
-        match self.system_dialog(|| {
+    fn load_schema_dialog(&mut self, ctx: &Context) {
+        let dir = self.picker_start_dir();
+        self.start_system_dialog(ctx, PickerPurpose::LoadSchema, dir, None, || {
             rfd::FileDialog::new()
                 .set_title("Load Kaitai Struct Schema")
                 .add_filter("Kaitai Struct", &["ksy"])
                 .pick_file()
-        }) {
-            Some(Some(path)) => self.apply_picked_file(PickerPurpose::LoadSchema, path),
-            Some(None) => {}
-            None => {
-                let dir = self.picker_start_dir();
-                self.file_picker = Some(FilePicker::new(PickerPurpose::LoadSchema, &dir, None));
-            }
-        }
+                .into_iter()
+                .collect()
+        });
     }
 
-    fn load_overlay_dialog(&mut self) {
+    fn load_overlay_dialog(&mut self, ctx: &Context) {
         if self.tabs.is_empty() {
             return;
         }
-        match self.system_dialog(|| {
+        let dir = self.picker_start_dir();
+        self.start_system_dialog(ctx, PickerPurpose::LoadOverlay, dir, None, || {
             rfd::FileDialog::new()
                 .set_title("Load Overlay JSON")
                 .add_filter("JSON Overlay", &["json"])
                 .pick_file()
-        }) {
-            Some(Some(path)) => self.apply_picked_file(PickerPurpose::LoadOverlay, path),
-            Some(None) => {}
-            None => {
-                let dir = self.picker_start_dir();
-                self.file_picker = Some(FilePicker::new(PickerPurpose::LoadOverlay, &dir, None));
-            }
-        }
+                .into_iter()
+                .collect()
+        });
     }
 
-    fn save_overlay_dialog(&mut self) {
+    fn save_overlay_dialog(&mut self, ctx: &Context) {
         let Some(suggested) = self
             .tabs
             .get(self.active_tab)
@@ -715,22 +784,17 @@ impl RexEditorApp {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let chosen = self.system_dialog(|| {
+        let (start, dialog_name) = (dir.clone(), name.clone());
+        self.start_system_dialog(ctx, PickerPurpose::SaveOverlayAs, dir, Some(name), move || {
             rfd::FileDialog::new()
                 .set_title("Save Overlay JSON As")
                 .add_filter("JSON Overlay", &["json"])
-                .set_directory(&dir)
-                .set_file_name(&name)
+                .set_directory(&start)
+                .set_file_name(&dialog_name)
                 .save_file()
+                .into_iter()
+                .collect()
         });
-        match chosen {
-            Some(Some(path)) => self.apply_picked_file(PickerPurpose::SaveOverlayAs, path),
-            Some(None) => {}
-            None => {
-                self.file_picker =
-                    Some(FilePicker::new(PickerPurpose::SaveOverlayAs, &dir, Some(&name)));
-            }
-        }
     }
 
     fn toggle_python_console(&mut self) {
@@ -1016,23 +1080,23 @@ impl RexEditorApp {
             });
 
             if open_dialog {
-                self.open_file_dialog();
+                self.open_file_dialog(ctx);
                 return;
             }
             if load_overlay {
-                self.load_overlay_dialog();
+                self.load_overlay_dialog(ctx);
                 return;
             }
             if save_file {
-                self.save_active(false);
+                self.save_active(ctx, false);
                 return;
             }
             if save_as {
-                self.save_active(true);
+                self.save_active(ctx, true);
                 return;
             }
             if save_overlay {
-                self.save_overlay_dialog();
+                self.save_overlay_dialog(ctx);
                 return;
             }
             if toggle_python {
@@ -1335,6 +1399,7 @@ impl eframe::App for RexEditorApp {
             ctx.request_repaint_after(Duration::from_millis(32));
         }
 
+        self.poll_system_dialog();
         if self.file_picker.is_none() {
             self.handle_keyboard_shortcuts(ctx);
         }
@@ -1346,7 +1411,7 @@ impl eframe::App for RexEditorApp {
                 ui.menu_button("File", |ui| {
                     if ui.button("Open Binary... (Ctrl+O)").clicked() {
                         ui.close_menu();
-                        self.open_file_dialog();
+                        self.open_file_dialog(ctx);
                     }
                     let has_doc = !self.tabs.is_empty();
                     if ui
@@ -1354,14 +1419,14 @@ impl eframe::App for RexEditorApp {
                         .clicked()
                     {
                         ui.close_menu();
-                        self.save_active(false);
+                        self.save_active(ctx, false);
                     }
                     if ui
                         .add_enabled(has_doc, egui::Button::new("Save As... (Ctrl+Shift+S)"))
                         .clicked()
                     {
                         ui.close_menu();
-                        self.save_active(true);
+                        self.save_active(ctx, true);
                     }
                     ui.separator();
                     if ui
@@ -1372,7 +1437,7 @@ impl eframe::App for RexEditorApp {
                         .clicked()
                     {
                         ui.close_menu();
-                        self.load_overlay_dialog();
+                        self.load_overlay_dialog(ctx);
                     }
                     if ui
                         .add_enabled(
@@ -1382,7 +1447,7 @@ impl eframe::App for RexEditorApp {
                         .clicked()
                     {
                         ui.close_menu();
-                        self.save_overlay_dialog();
+                        self.save_overlay_dialog(ctx);
                     }
                 });
 
@@ -1557,7 +1622,7 @@ impl eframe::App for RexEditorApp {
                         }
                     });
                     if load {
-                        self.load_schema_dialog();
+                        self.load_schema_dialog(ctx);
                     }
                 }
 
@@ -1574,7 +1639,7 @@ impl eframe::App for RexEditorApp {
                     .on_hover_text("Open Binary File (Ctrl+O)")
                     .clicked()
                 {
-                    self.open_file_dialog();
+                    self.open_file_dialog(ctx);
                 }
                 let mut save_clicked = false;
                 if let Some(tab) = self.tabs.get_mut(self.active_tab) {
@@ -1626,7 +1691,7 @@ impl eframe::App for RexEditorApp {
                     }
                 }
                 if save_clicked {
-                    self.save_active(false);
+                    self.save_active(ctx, false);
                 }
                 if ui
                     .toggle_value(&mut self.python.open, "🐍 Python")
@@ -2148,7 +2213,7 @@ impl eframe::App for RexEditorApp {
                     ui.label("Drop a binary file anywhere in this window or click below to begin.");
                     ui.add_space(16.0);
                     if ui.button("📂 Open Binary File (Ctrl+O)").clicked() {
-                        self.open_file_dialog();
+                        self.open_file_dialog(ctx);
                     }
                 });
                 return;
@@ -2528,32 +2593,102 @@ fn render_help_contents(ui: &mut egui::Ui) {
 mod tests {
     use super::*;
 
+    /// Polls until the background dialog thread has answered.
+    fn wait_for_dialog(app: &mut RexEditorApp) {
+        for _ in 0..500 {
+            app.poll_system_dialog();
+            if app.pending_dialog.is_none() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("dialog thread never answered");
+    }
+
     #[test]
-    fn instant_dialog_failure_switches_to_the_builtin_picker() {
+    fn system_dialogs_run_off_the_ui_thread() {
+        let ctx = Context::default();
         let mut app = RexEditorApp::new(Vec::new());
         app.system_dialogs = true;
-        // A real Cancel takes a person longer than the threshold.
-        let cancelled = app.system_dialog(|| {
-            std::thread::sleep(SYSTEM_DIALOG_MIN_HUMAN_TIME + Duration::from_millis(20));
-            None::<PathBuf>
+        let (release, gate) = mpsc::channel::<()>();
+        let started = Instant::now();
+        let purpose = PickerPurpose::LoadOverlay;
+        app.start_system_dialog(&ctx, purpose, PathBuf::from("/"), None, move || {
+            // Stands in for a dialog the user keeps open.
+            let _ = gate.recv_timeout(Duration::from_secs(5));
+            Vec::new()
         });
-        assert_eq!(cancelled, Some(None));
-        assert!(app.system_dialogs);
-        // A dialog that "returns" instantly never appeared.
-        assert_eq!(app.system_dialog(|| None::<PathBuf>), None);
-        assert!(!app.system_dialogs);
-        // From then on the system dialog isn't tried at all.
-        assert_eq!(app.system_dialog(|| -> Option<PathBuf> { panic!("not called") }), None);
+        assert!(started.elapsed() < Duration::from_millis(200), "the UI thread was blocked");
+        assert!(app.pending_dialog.is_some());
+        app.poll_system_dialog();
+        assert!(app.pending_dialog.is_some(), "still waiting while the dialog is open");
+        // Another dialog can't be stacked on top.
+        let open = PickerPurpose::OpenBinary;
+        app.start_system_dialog(&ctx, open, PathBuf::from("/"), None, Vec::new);
+        assert_eq!(app.status_banner, "A file dialog is already open");
+        std::thread::sleep(SYSTEM_DIALOG_MIN_HUMAN_TIME);
+        release.send(()).unwrap();
+        wait_for_dialog(&mut app);
+        assert!(app.system_dialogs, "a slow Cancel is a real Cancel");
+        assert!(app.file_picker.is_none());
+    }
 
+    #[test]
+    fn instant_dialog_failure_switches_to_the_builtin_picker() {
+        let ctx = Context::default();
+        let mut app = RexEditorApp::new(Vec::new());
         app.system_dialogs = true;
-        assert_eq!(app.system_dialog(|| Some(PathBuf::from("x"))), Some(Some(PathBuf::from("x"))));
+        // A dialog that "returns" instantly never appeared.
+        let purpose = PickerPurpose::LoadOverlay;
+        app.start_system_dialog(&ctx, purpose, PathBuf::from("/tmp"), None, Vec::new);
+        wait_for_dialog(&mut app);
+        assert!(!app.system_dialogs);
+        assert_eq!(app.file_picker.as_ref().map(|p| p.purpose), Some(purpose));
+
+        // From then on the built-in picker opens directly.
+        app.file_picker = None;
+        let open = PickerPurpose::OpenBinary;
+        app.start_system_dialog(&ctx, open, PathBuf::from("/tmp"), None, || {
+            panic!("system dialog must not run")
+        });
+        assert!(app.pending_dialog.is_none());
+        assert_eq!(app.file_picker.as_ref().map(|p| p.purpose), Some(open));
+    }
+
+    #[test]
+    fn dialog_result_applies_to_the_tab_that_opened_it() {
+        let dir = std::env::temp_dir().join(format!("rex-dialog-tab-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["a.bin", "b.bin"] {
+            std::fs::write(dir.join(name), [1, 2, 3]).unwrap();
+        }
+        let ctx = Context::default();
+        let mut app = RexEditorApp::new(vec![dir.join("a.bin"), dir.join("b.bin")]);
+        app.system_dialogs = true;
+        app.active_tab = 0;
+        let target = dir.join("a-copy.bin");
+        let answer = target.clone();
+        let (release, gate) = mpsc::channel::<()>();
+        let save_as = PickerPurpose::SaveBinaryAs;
+        app.start_system_dialog(&ctx, save_as, dir.clone(), None, move || {
+            let _ = gate.recv_timeout(Duration::from_secs(5));
+            vec![answer]
+        });
+        app.active_tab = 1; // the user switches tabs while the dialog is open
+        release.send(()).unwrap();
+        wait_for_dialog(&mut app);
+        assert_eq!(app.tabs[0].doc.path, target, "tab 0 was saved as the new file");
+        assert_eq!(app.tabs[1].doc.path, dir.join("b.bin"));
+        assert_eq!(std::fs::read(&target).unwrap(), [1, 2, 3]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn open_without_system_dialog_shows_the_builtin_picker() {
         let mut app = RexEditorApp::new(Vec::new());
         app.system_dialogs = false;
-        app.open_file_dialog();
+        app.open_file_dialog(&Context::default());
         assert_eq!(app.file_picker.as_ref().map(|p| p.purpose), Some(PickerPurpose::OpenBinary));
     }
 
@@ -2578,7 +2713,7 @@ mod tests {
         let mut restarted = RexEditorApp::new(Vec::new());
         restarted.system_dialogs = false;
         restarted.gui_state = GuiState::load(&state_path);
-        restarted.open_file_dialog();
+        restarted.open_file_dialog(&Context::default());
         let picker = restarted.file_picker.as_ref().expect("built-in picker shown");
         assert!(
             crate::paths::expand_path(&picker.input).starts_with(&firmware),
@@ -2592,7 +2727,7 @@ mod tests {
         let mut gone = RexEditorApp::new(Vec::new());
         gone.system_dialogs = false;
         gone.gui_state = GuiState::load(&state_path);
-        gone.open_file_dialog();
+        gone.open_file_dialog(&Context::default());
         let picker = gone.file_picker.as_ref().unwrap();
         assert!(!crate::paths::expand_path(&picker.input).starts_with(&firmware));
         let _ = std::fs::remove_dir_all(&root);

@@ -160,12 +160,14 @@ pub struct Highlights<'a> {
     pub protocol: Option<(&'a str, &'a Report)>,
 }
 
-// Low-alpha washes only, leaving byte colors and user borders intact.
+// Translucent washes (~20% of blue, purple, green and orange), leaving byte colors and user
+// borders intact. Over the panel background they reach about 1.35-1.5:1 contrast so field
+// boundaries stand out, while byte text on top stays above 9:1 (see the contrast test).
 const PROTOCOL_TINTS: [Color32; 4] = [
-    Color32::from_rgba_premultiplied(9, 19, 27, 30),
-    Color32::from_rgba_premultiplied(23, 13, 28, 30),
-    Color32::from_rgba_premultiplied(8, 24, 19, 30),
-    Color32::from_rgba_premultiplied(27, 18, 9, 30),
+    Color32::from_rgba_premultiplied(15, 33, 47, 52),
+    Color32::from_rgba_premultiplied(40, 22, 49, 52),
+    Color32::from_rgba_premultiplied(14, 42, 33, 52),
+    Color32::from_rgba_premultiplied(47, 31, 15, 52),
 ];
 
 pub fn render_hex_viewport(
@@ -176,7 +178,11 @@ pub fn render_hex_viewport(
     active_column: &mut EditColumn,
     request_add_field: &mut bool,
 ) {
-    let Highlights { search: search_matches, diff: diff_other, protocol } = highlights;
+    let Highlights {
+        search: search_matches,
+        diff: diff_other,
+        protocol,
+    } = highlights;
     // Strictly clip this viewport to its allocated region so side-by-side panes never overlap.
     let pane_clip = ui.max_rect().intersect(ui.clip_rect());
     ui.set_clip_rect(pane_clip);
@@ -213,7 +219,11 @@ pub fn render_hex_viewport(
         + (bpr - 1) as f32 * byte_step
         + ((bpr - 1) / 8) as f32 * group_gap
         + 2.0
-        + (if show_ascii { ascii_gap + bpr as f32 } else { 0.0 })
+        + (if show_ascii {
+            ascii_gap + bpr as f32
+        } else {
+            0.0
+        })
         + 1.0;
 
     let usable_w = (avail_w - 14.0).max(120.0);
@@ -253,7 +263,9 @@ pub fn render_hex_viewport(
                 )
                 .fill(color),
             )
-            .on_hover_text("Click or press 'i' to switch Overwrite / Insert mode; Esc returns to View mode")
+            .on_hover_text(
+                "Click or press 'i' to switch Overwrite / Insert mode; Esc returns to View mode",
+            )
             .clicked()
         {
             doc.cycle_edit_mode();
@@ -274,14 +286,19 @@ pub fn render_hex_viewport(
         }
         if let Some((name, report)) = protocol {
             let (label, detail) = if let Some(warning) = &report.warning {
-                let label = egui::RichText::new(format!("! {name}")).color(ui.visuals().warn_fg_color);
+                let label =
+                    egui::RichText::new(format!("! {name}")).color(ui.visuals().warn_fg_color);
                 (label, warning.as_str())
             } else {
-                (egui::RichText::new(name).weak(), "Configure fields in the Protocol menu")
+                (
+                    egui::RichText::new(name).weak(),
+                    "Configure fields in the Protocol menu",
+                )
             };
             ui.scope(|ui| {
                 ui.set_max_width(140.0);
-                ui.add(egui::Label::new(label).truncate()).on_hover_text(detail);
+                ui.add(egui::Label::new(label).truncate())
+                    .on_hover_text(detail);
             });
         }
         let summary = match &doc.selection {
@@ -307,13 +324,14 @@ pub fn render_hex_viewport(
         );
         if !doc.status.is_empty() {
             ui.separator();
-            ui.add(egui::Label::new(egui::RichText::new(&doc.status).monospace().weak()).truncate());
+            ui.add(
+                egui::Label::new(egui::RichText::new(&doc.status).monospace().weak()).truncate(),
+            );
         }
     });
 
     // ---- Header strip: column offsets ----
-    let (hrect, _) =
-        ui.allocate_exact_size(Vec2::new(avail_w, row_height), Sense::hover());
+    let (hrect, _) = ui.allocate_exact_size(Vec2::new(avail_w, row_height), Sense::hover());
     let header_layout = Layout {
         left: hrect.left(),
         char_w,
@@ -361,6 +379,20 @@ pub fn render_hex_viewport(
     ui.spacing_mut().item_spacing.y = 0.0;
     let total_rows = doc.row_count();
 
+    // Field details for the byte under the mouse go in a fixed strip along the pane's
+    // bottom edge rather than a tooltip next to the cursor. Reserved only while there are
+    // fields to describe, with a constant height so the rows don't jump while hovering.
+    let show_info =
+        (doc.settings.show_overlays && doc.fields.iter().any(|f| f.visible)) || protocol.is_some();
+    let info_font = FontId::monospace((font_size - 1.0).max(10.0));
+    let info_line_h = ui.fonts(|f| f.row_height(&info_font)) + 2.0;
+    let info_h = if show_info {
+        INFO_LINES as f32 * info_line_h + 8.0
+    } else {
+        0.0
+    };
+    let mut hover_info: Vec<String> = Vec::new();
+
     let mut scroll_area = if header_layout.width() > avail_w + 2.0 {
         egui::ScrollArea::both()
     } else {
@@ -368,6 +400,7 @@ pub fn render_hex_viewport(
     }
     .id_salt(viewport_id)
     .max_width(avail_w)
+    .max_height((ui.available_height() - info_h).max(row_height))
     .auto_shrink([false, false])
     .animated(false)
     .drag_to_scroll(false);
@@ -640,65 +673,14 @@ pub fn render_hex_viewport(
                             }
                         }
 
-                        // ---- Combine user and protocol field details on hover ----
+                        // ---- User and protocol field details for the info strip ----
                         if resp.hovered()
-                            && (doc.settings.show_overlays || protocol.is_some())
+                            && show_info
                             && let Some(pos) = ui.input(|i| i.pointer.hover_pos())
                             && let Some((col, _)) = lay.hit_test(pos.x)
                             && col < count
                         {
-                            let hovered_off = offset + col;
-                            let mut tip = String::new();
-                            if doc.settings.show_overlays && let Some(f) = doc
-                                .fields
-                                .iter()
-                                .find(|f| f.visible && f.contains(hovered_off))
-                            {
-                                tip = if f.description.is_empty() {
-                                    format!(
-                                        "Field: {}\nRange: 0x{:X}..0x{:X} ({} bytes)",
-                                        f.name,
-                                        f.start,
-                                        f.end,
-                                        f.len()
-                                    )
-                                } else {
-                                    format!(
-                                        "Field: {}\nRange: 0x{:X}..0x{:X} ({} bytes)\n{}",
-                                        f.name,
-                                        f.start,
-                                        f.end,
-                                        f.len(),
-                                        f.description
-                                    )
-                                };
-                            }
-                            if let Some((name, report)) = protocol {
-                                for f in report.at(hovered_off) {
-                                    if !tip.is_empty() {
-                                        tip.push('\n');
-                                    }
-                                    tip.push_str(name);
-                                    if let Some(ty) = &f.enclosing_type {
-                                        tip.push_str(&format!(" / {ty}"));
-                                    }
-                                    tip.push_str(&format!(" · {}", f.path));
-                                    if let Some(value) = f.value {
-                                        tip.push_str(&format!(" = {value}"));
-                                    }
-                                    if let Some(label) = &f.enum_label {
-                                        tip.push_str(&format!(" ({label})"));
-                                    }
-                                    tip.push_str(&format!(
-                                        "\n0x{:X}..0x{:X} ({} {})",
-                                        f.range.start, f.range.end - 1, f.range.len(),
-                                        if f.range.len() == 1 { "byte" } else { "bytes" }
-                                    ));
-                                }
-                            }
-                            if !tip.is_empty() {
-                                resp.clone().on_hover_text(tip);
-                            }
+                            hover_info = field_details(doc, protocol, offset + col);
                         }
 
                         // ---- Mouse interaction ----
@@ -796,6 +778,121 @@ pub fn render_hex_viewport(
         total_rows,
         *active_column,
     );
+
+    if show_info {
+        paint_info_strip(
+            ui,
+            avail_w,
+            info_h,
+            info_line_h,
+            &info_font,
+            &hover_info,
+            pane_clip,
+        );
+    }
+}
+
+/// Lines in the field info strip at the bottom of the hex pane.
+const INFO_LINES: usize = 3;
+
+/// One line per field covering `abs`: the user's overlay field first, then every
+/// protocol field (outermost first) with its value, enum label and byte range.
+fn field_details(doc: &Document, protocol: Option<(&str, &Report)>, abs: usize) -> Vec<String> {
+    let bytes = |n: usize| if n == 1 { "byte" } else { "bytes" };
+    let mut lines = Vec::new();
+    if doc.settings.show_overlays
+        && let Some(f) = doc.fields.iter().find(|f| f.visible && f.contains(abs))
+    {
+        let mut line = format!(
+            "Field {}  0x{:X}..0x{:X} ({} {})",
+            f.name,
+            f.start,
+            f.end,
+            f.len(),
+            bytes(f.len())
+        );
+        if !f.description.is_empty() {
+            line.push_str(&format!("  {}", f.description));
+        }
+        lines.push(line);
+    }
+    if let Some((name, report)) = protocol {
+        for f in report.at(abs) {
+            let mut line = name.to_string();
+            if let Some(ty) = &f.enclosing_type {
+                line.push_str(&format!(" / {ty}"));
+            }
+            line.push_str(&format!(" · {}", f.path));
+            if let Some(value) = f.value {
+                line.push_str(&format!(" = {value}"));
+            }
+            if let Some(label) = &f.enum_label {
+                line.push_str(&format!(" ({label})"));
+            }
+            let len = f.range.len();
+            line.push_str(&format!(
+                "  0x{:X}..0x{:X} ({len} {})",
+                f.range.start,
+                f.range.end - 1,
+                bytes(len)
+            ));
+            lines.push(line);
+        }
+    }
+    lines
+}
+
+/// Draws the field info strip: a rule, then up to `INFO_LINES` lines of details (or a
+/// hint when nothing is hovered), each cut to the pane width.
+fn paint_info_strip(
+    ui: &mut egui::Ui,
+    width: f32,
+    height: f32,
+    line_h: f32,
+    font: &FontId,
+    lines: &[String],
+    clip: Rect,
+) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
+    let painter = ui.painter().with_clip_rect(rect.intersect(clip));
+    let rule = Stroke::new(1.0_f32, ui.visuals().widgets.noninteractive.bg_stroke.color);
+    painter.hline(rect.x_range(), rect.top() + 2.0, rule);
+    let char_w = ui.fonts(|f| f.glyph_width(font, '0')).max(1.0);
+    let max_chars = ((width / char_w) as usize).saturating_sub(1).max(8);
+    let fit = |text: &str| {
+        if text.chars().count() <= max_chars {
+            text.to_owned()
+        } else {
+            let mut cut: String = text.chars().take(max_chars - 1).collect();
+            cut.push('…');
+            cut
+        }
+    };
+    let mut shown: Vec<(String, Color32)> = if lines.is_empty() {
+        vec![(
+            "Hover a field to see its details here".to_owned(),
+            ui.visuals().weak_text_color(),
+        )]
+    } else {
+        lines.iter().map(|l| (fit(l), HEADER_FG)).collect()
+    };
+    if shown.len() > INFO_LINES {
+        let hidden = shown.len() - (INFO_LINES - 1);
+        shown.truncate(INFO_LINES - 1);
+        shown.push((
+            format!("… and {hidden} more"),
+            ui.visuals().weak_text_color(),
+        ));
+    }
+    for (i, (text, color)) in shown.into_iter().enumerate() {
+        painter.text(
+            Pos2::new(rect.left(), rect.top() + 6.0 + i as f32 * line_h),
+            Align2::LEFT_TOP,
+            text,
+            font.clone(),
+            color,
+        );
+    }
 }
 
 /// Extends an in-progress drag selection to the byte under the pointer and auto-scrolls
@@ -815,8 +912,13 @@ fn update_drag_selection(
     if !ctx.data(|d| d.get_temp::<bool>(drag_id)).unwrap_or(false) {
         return;
     }
-    let (primary_down, pointer, dt) =
-        ui.input(|i| (i.pointer.primary_down(), i.pointer.latest_pos(), i.stable_dt));
+    let (primary_down, pointer, dt) = ui.input(|i| {
+        (
+            i.pointer.primary_down(),
+            i.pointer.latest_pos(),
+            i.stable_dt,
+        )
+    });
     if !primary_down {
         ctx.data_mut(|d| d.remove::<bool>(drag_id));
         return;
@@ -858,8 +960,12 @@ fn update_drag_selection(
     }
     lay.left = inner.left() - state.offset.x;
 
-    let y = pos.y.clamp(inner.top(), (inner.bottom() - 1.0).max(inner.top()));
-    let row = (((y - inner.top() + state.offset.y) / row_height).floor().max(0.0) as usize)
+    let y = pos
+        .y
+        .clamp(inner.top(), (inner.bottom() - 1.0).max(inner.top()));
+    let row = (((y - inner.top() + state.offset.y) / row_height)
+        .floor()
+        .max(0.0) as usize)
         .min(total_rows - 1);
     let (col, _) = lay.hit_test_clamped(pos.x, active_column);
     let target = match doc.display_row(row) {
@@ -898,22 +1004,42 @@ mod tests {
         // First byte: top and left edges only.
         assert_eq!(
             edges(4, 16),
-            BorderEdges { top: true, bottom: false, left: true, right: false }
+            BorderEdges {
+                top: true,
+                bottom: false,
+                left: true,
+                right: false
+            }
         );
         // End of the first row: the row break closes the right side.
         assert_eq!(
             edges(15, 16),
-            BorderEdges { top: true, bottom: true, left: false, right: true }
+            BorderEdges {
+                top: true,
+                bottom: true,
+                left: false,
+                right: true
+            }
         );
         // Start of the second row opens on the left.
         assert_eq!(
             edges(16, 16),
-            BorderEdges { top: true, bottom: true, left: true, right: false }
+            BorderEdges {
+                top: true,
+                bottom: true,
+                left: true,
+                right: false
+            }
         );
         // Last byte: below it and to its right are outside the field.
         assert_eq!(
             edges(20, 16),
-            BorderEdges { top: false, bottom: true, left: false, right: true }
+            BorderEdges {
+                top: false,
+                bottom: true,
+                left: false,
+                right: true
+            }
         );
         // Last byte of a short final row closes on the right.
         assert!(BorderEdges::for_byte(&field(0, 100), 17, 1, 2, 16).right);
@@ -921,7 +1047,16 @@ mod tests {
 
     fn draw(h: &mut Harness, doc: &mut Document, column: &mut EditColumn) -> FullOutput {
         let mut add = false;
-        h.frame(|ui| render_hex_viewport(ui, "hex_viewport_primary", doc, Highlights::default(), column, &mut add))
+        h.frame(|ui| {
+            render_hex_viewport(
+                ui,
+                "hex_viewport_primary",
+                doc,
+                Highlights::default(),
+                column,
+                &mut add,
+            )
+        })
     }
 
     /// Stroke, fill and text colors used in a frame.
@@ -931,7 +1066,9 @@ mod tests {
             match &clipped.shape {
                 Shape::LineSegment { stroke, .. } => lines.push(stroke.color),
                 Shape::Rect(r) => fills.push(r.fill),
-                Shape::Text(t) => texts.extend(t.galley.job.sections.iter().map(|s| s.format.color)),
+                Shape::Text(t) => {
+                    texts.extend(t.galley.job.sections.iter().map(|s| s.format.color))
+                }
                 _ => {}
             }
         }
@@ -967,6 +1104,47 @@ mod tests {
     }
 
     #[test]
+    fn protocol_tints_stand_out_from_the_background_but_keep_text_readable() {
+        fn luminance(c: [f32; 3]) -> f32 {
+            let lin = |v: f32| {
+                let v = v / 255.0;
+                if v <= 0.039_28 {
+                    v / 12.92
+                } else {
+                    ((v + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * lin(c[0]) + 0.7152 * lin(c[1]) + 0.0722 * lin(c[2])
+        }
+        fn contrast(a: [f32; 3], b: [f32; 3]) -> f32 {
+            let (hi, lo) = {
+                let (la, lb) = (luminance(a), luminance(b));
+                if la > lb { (la, lb) } else { (lb, la) }
+            };
+            (hi + 0.05) / (lo + 0.05)
+        }
+        // The workstation panel fill and plain byte text (theme.rs / NamedColor::White).
+        let bg = [24.0, 27.0, 34.0];
+        let text = [230.0, 235.0, 240.0];
+        for tint in PROTOCOL_TINTS {
+            // Premultiplied "over" compositing onto the background.
+            let a = f32::from(tint.a()) / 255.0;
+            let px = [tint.r(), tint.g(), tint.b()];
+            let shown: [f32; 3] = std::array::from_fn(|i| bg[i] * (1.0 - a) + f32::from(px[i]));
+            let vs_bg = contrast(shown, bg);
+            assert!(
+                vs_bg >= 1.3,
+                "tint {tint:?} too faint: {vs_bg:.2}:1 against the background"
+            );
+            let vs_text = contrast(shown, text);
+            assert!(
+                vs_text >= 7.0,
+                "tint {tint:?} hurts readability: text at {vs_text:.1}:1"
+            );
+        }
+    }
+
+    #[test]
     fn protocol_tints_both_columns_below_other_highlights() {
         let mut doc = Document::from_bytes("t.bin".into(), vec![0; 10]);
         doc.select_offset(0, false);
@@ -978,7 +1156,8 @@ mod tests {
             &doc.buffer,
             "seq: [{id: first, size: 5}, {id: second, size: 5}]",
             None,
-        ).unwrap();
+        )
+        .unwrap();
         let mut other = doc.buffer.clone();
         other.overwrite(3, &[1]);
         let mut h = Harness::new(900.0, 400.0);
@@ -996,16 +1175,103 @@ mod tests {
         };
         render(&mut doc, true);
         let fills = render(&mut doc, true);
-        for color in [SELECTION_BG, SEARCH_BG, DIFF_BG,
-            field_color32(FieldColor::Blue).gamma_multiply(0.45), PROTOCOL_TINTS[0]] {
-            assert_eq!(fills.iter().filter(|&&c| c == color).count(), 2, "{color:?}");
+        for color in [
+            SELECTION_BG,
+            SEARCH_BG,
+            DIFF_BG,
+            field_color32(FieldColor::Blue).gamma_multiply(0.45),
+            PROTOCOL_TINTS[0],
+        ] {
+            assert_eq!(
+                fills.iter().filter(|&&c| c == color).count(),
+                2,
+                "{color:?}"
+            );
         }
-        assert_eq!(fills.iter().filter(|&&c| c == PROTOCOL_TINTS[1]).count(), 10);
+        assert_eq!(
+            fills.iter().filter(|&&c| c == PROTOCOL_TINTS[1]).count(),
+            10
+        );
         doc.settings.show_overlays = false;
         let fills = render(&mut doc, true);
         assert_eq!(fills.iter().filter(|&&c| c == PROTOCOL_TINTS[0]).count(), 4);
-        assert!(!render(&mut doc, false).iter().any(|c| PROTOCOL_TINTS.contains(c)));
+        assert!(
+            !render(&mut doc, false)
+                .iter()
+                .any(|c| PROTOCOL_TINTS.contains(c))
+        );
         assert_eq!(doc.fields.len(), 1);
+    }
+
+    #[test]
+    fn hovering_a_field_shows_details_in_the_bottom_strip_not_a_tooltip() {
+        let bytes = include_bytes!("../../rex-core/tests/fixtures/two-frames.gif");
+        let mut doc = Document::from_bytes("sample.bin".into(), bytes.to_vec());
+        let gif = rex_core::protocol::detect(&doc.buffer).unwrap();
+        let report = rex_core::protocol::parse(&doc.buffer, gif.schema, gif.entry).unwrap();
+        let mut h = Harness::new(900.0, 400.0);
+        let mut column = EditColumn::Hex;
+        let mut frame = |h: &mut Harness, doc: &mut Document| {
+            h.frame(|ui| {
+                let highlights = Highlights {
+                    protocol: Some((gif.name, &report)),
+                    ..Default::default()
+                };
+                render_hex_viewport(ui, "test", doc, highlights, &mut column, &mut false);
+            })
+        };
+        frame(&mut h, &mut doc);
+        let out = frame(&mut h, &mut doc);
+        let hint = find_text(&out, "Hover a field").expect("strip shows a hint when idle");
+
+        // Hover the first byte (the "GIF89a" signature) and wait past the tooltip delay.
+        let target = byte_pos(&out, "00000000", 0);
+        h.move_to(target);
+        let mut out = frame(&mut h, &mut doc);
+        for _ in 0..90 {
+            out = frame(&mut h, &mut doc);
+        }
+        let detail = find_text(&out, "GIF89a · signature").expect("details in the strip");
+        assert!(
+            detail.top() >= hint.top() - 1.0,
+            "drawn in the strip at the bottom edge"
+        );
+        assert!(
+            detail.top() > target.y + 100.0,
+            "far from the pointer, not beside it"
+        );
+        let mentions = out
+            .shapes
+            .iter()
+            .filter(|c| matches!(&c.shape, Shape::Text(t) if t.galley.text().contains("signature")))
+            .count();
+        assert_eq!(
+            mentions, 1,
+            "no tooltip repeats the details next to the mouse"
+        );
+    }
+
+    #[test]
+    fn field_details_list_user_and_protocol_fields() {
+        let bytes = include_bytes!("../../rex-core/tests/fixtures/two-frames.gif");
+        let mut doc = Document::from_bytes("sample.bin".into(), bytes.to_vec());
+        doc.add_field(Field {
+            name: "magic".into(),
+            end: 5,
+            description: "header".into(),
+            ..Default::default()
+        });
+        let gif = rex_core::protocol::detect(&doc.buffer).unwrap();
+        let report = rex_core::protocol::parse(&doc.buffer, gif.schema, gif.entry).unwrap();
+        let lines = field_details(&doc, Some((gif.name, &report)), 1);
+        assert_eq!(lines[0], "Field magic  0x0..0x5 (6 bytes)  header");
+        assert!(
+            lines[1].starts_with("GIF89a · signature") && lines[1].ends_with("0x0..0x2 (3 bytes)"),
+            "{lines:?}"
+        );
+        doc.settings.show_overlays = false;
+        assert!(!field_details(&doc, Some((gif.name, &report)), 1)[0].starts_with("Field"));
+        assert!(field_details(&doc, None, 1).is_empty());
     }
 
     #[test]
@@ -1063,12 +1329,16 @@ mod tests {
         let r = find_text(out, label).unwrap_or_else(|| panic!("row {label} not drawn"));
         let char_w = r.width() / label.len() as f32;
         // Offsets take 10 columns; each byte 3; +1 for centre of the first digit.
-        Pos2::new(r.left() + (10 + 3 * col) as f32 * char_w + char_w, r.center().y)
+        Pos2::new(
+            r.left() + (10 + 3 * col) as f32 * char_w + char_w,
+            r.center().y,
+        )
     }
 
     #[test]
     fn dragging_past_the_bottom_edge_scrolls_and_extends_selection() {
-        let mut doc = Document::from_bytes("t.bin".into(), (0..16 * 400).map(|i| i as u8).collect());
+        let mut doc =
+            Document::from_bytes("t.bin".into(), (0..16 * 400).map(|i| i as u8).collect());
         doc.select_offset(0, false);
         let mut column = EditColumn::Hex;
         let mut h = Harness::new(900.0, 420.0);
@@ -1080,11 +1350,19 @@ mod tests {
         h.press(start);
         draw(&mut h, &mut doc, &mut column);
         // The first move crosses into the next byte before egui recognises the drag.
-        for delta in [Vec2::new(30.0, 0.0), Vec2::new(30.0, 40.0), Vec2::new(0.0, 120.0)] {
+        for delta in [
+            Vec2::new(30.0, 0.0),
+            Vec2::new(30.0, 40.0),
+            Vec2::new(0.0, 120.0),
+        ] {
             h.move_to(start + delta);
             draw(&mut h, &mut doc, &mut column);
         }
-        assert_eq!(doc.selection.unwrap().anchor, 0x32, "drag anchors where it was pressed");
+        assert_eq!(
+            doc.selection.unwrap().anchor,
+            0x32,
+            "drag anchors where it was pressed"
+        );
         assert_eq!(doc.scroll, 0, "no scrolling away from the edges");
 
         // Hold the pointer below the viewport.
@@ -1093,10 +1371,16 @@ mod tests {
             draw(&mut h, &mut doc, &mut column);
         }
         let scrolled = doc.scroll;
-        assert!(scrolled > 5, "viewport should auto-scroll down, scroll = {scrolled}");
+        assert!(
+            scrolled > 5,
+            "viewport should auto-scroll down, scroll = {scrolled}"
+        );
         let sel = doc.selection.unwrap();
         assert_eq!(sel.anchor, 0x32);
-        assert!(sel.cursor / 16 >= scrolled, "selection follows the scrolled rows");
+        assert!(
+            sel.cursor / 16 >= scrolled,
+            "selection follows the scrolled rows"
+        );
 
         // Releasing stops the auto-scroll.
         h.release(Pos2::new(start.x, 418.0));
@@ -1116,7 +1400,10 @@ mod tests {
         let mut h = Harness::new(900.0, 400.0);
         draw(&mut h, &mut doc, &mut column);
         let out = draw(&mut h, &mut doc, &mut column);
-        assert!(find_text(&out, "__").is_none(), "hidden outside Insert mode");
+        assert!(
+            find_text(&out, "__").is_none(),
+            "hidden outside Insert mode"
+        );
 
         doc.set_edit_mode(Some(rex_core::EditKind::Insert));
         draw(&mut h, &mut doc, &mut column);
@@ -1133,10 +1420,17 @@ mod tests {
         draw(&mut h, &mut doc, &mut column);
         h.release(slot.center());
         draw(&mut h, &mut doc, &mut column);
-        assert_eq!(doc.selection.unwrap().cursor, 3, "clicking the cell moves the cursor there");
+        assert_eq!(
+            doc.selection.unwrap().cursor,
+            3,
+            "clicking the cell moves the cursor there"
+        );
         doc.edit_nibble(0xB);
         let out = draw(&mut h, &mut doc, &mut column);
-        assert!(find_text(&out, "B_").is_some(), "pending digit shown in the end cell");
+        assert!(
+            find_text(&out, "B_").is_some(),
+            "pending digit shown in the end cell"
+        );
         doc.edit_nibble(0xC);
         assert_eq!(doc.buffer.read_range(0, 4), vec![0x41, 0x41, 0x41, 0xBC]);
     }
@@ -1157,7 +1451,8 @@ mod tests {
 
     #[test]
     fn dragging_past_the_top_edge_scrolls_up() {
-        let mut doc = Document::from_bytes("t.bin".into(), (0..16 * 400).map(|i| i as u8).collect());
+        let mut doc =
+            Document::from_bytes("t.bin".into(), (0..16 * 400).map(|i| i as u8).collect());
         doc.select_offset(16 * 200, false);
         let mut column = EditColumn::Hex;
         let mut h = Harness::new(900.0, 420.0);
