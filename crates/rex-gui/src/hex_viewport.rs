@@ -160,12 +160,14 @@ pub struct Highlights<'a> {
     pub protocol: Option<(&'a str, &'a Report)>,
 }
 
-// Low-alpha washes only, leaving byte colors and user borders intact.
+// Translucent washes (~20% of blue, purple, green and orange), leaving byte colors and user
+// borders intact. Over the panel background they reach about 1.35-1.5:1 contrast so field
+// boundaries stand out, while byte text on top stays above 9:1 (see the contrast test).
 const PROTOCOL_TINTS: [Color32; 4] = [
-    Color32::from_rgba_premultiplied(9, 19, 27, 30),
-    Color32::from_rgba_premultiplied(23, 13, 28, 30),
-    Color32::from_rgba_premultiplied(8, 24, 19, 30),
-    Color32::from_rgba_premultiplied(27, 18, 9, 30),
+    Color32::from_rgba_premultiplied(15, 33, 47, 52),
+    Color32::from_rgba_premultiplied(40, 22, 49, 52),
+    Color32::from_rgba_premultiplied(14, 42, 33, 52),
+    Color32::from_rgba_premultiplied(47, 31, 15, 52),
 ];
 
 pub fn render_hex_viewport(
@@ -964,6 +966,37 @@ mod tests {
         assert!(!lines.contains(&red));
         assert!(!texts.contains(&green));
         assert!(!fills.contains(&blue_bg));
+    }
+
+    #[test]
+    fn protocol_tints_stand_out_from_the_background_but_keep_text_readable() {
+        fn luminance(c: [f32; 3]) -> f32 {
+            let lin = |v: f32| {
+                let v = v / 255.0;
+                if v <= 0.039_28 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+            };
+            0.2126 * lin(c[0]) + 0.7152 * lin(c[1]) + 0.0722 * lin(c[2])
+        }
+        fn contrast(a: [f32; 3], b: [f32; 3]) -> f32 {
+            let (hi, lo) = {
+                let (la, lb) = (luminance(a), luminance(b));
+                if la > lb { (la, lb) } else { (lb, la) }
+            };
+            (hi + 0.05) / (lo + 0.05)
+        }
+        // The workstation panel fill and plain byte text (theme.rs / NamedColor::White).
+        let bg = [24.0, 27.0, 34.0];
+        let text = [230.0, 235.0, 240.0];
+        for tint in PROTOCOL_TINTS {
+            // Premultiplied "over" compositing onto the background.
+            let a = f32::from(tint.a()) / 255.0;
+            let px = [tint.r(), tint.g(), tint.b()];
+            let shown: [f32; 3] = std::array::from_fn(|i| bg[i] * (1.0 - a) + f32::from(px[i]));
+            let vs_bg = contrast(shown, bg);
+            assert!(vs_bg >= 1.3, "tint {tint:?} too faint: {vs_bg:.2}:1 against the background");
+            let vs_text = contrast(shown, text);
+            assert!(vs_text >= 7.0, "tint {tint:?} hurts readability: text at {vs_text:.1}:1");
+        }
     }
 
     #[test]
