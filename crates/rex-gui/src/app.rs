@@ -1631,6 +1631,8 @@ impl eframe::App for RexEditorApp {
                         ui.close_menu();
                         self.help_modal_open = true;
                     }
+                    ui.separator();
+                    ui.weak(format!("RexEditor {}", crate::cli::VERSION));
                 });
 
                 ui.separator();

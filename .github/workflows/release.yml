@@ -1,0 +1,122 @@
+name: Release
+
+# Pushing a version tag (v0.1.0, matching the version in Cargo.toml) builds and tests the
+# Windows installer and the Linux packages, then publishes them as a GitHub release.
+# Manual runs and pull requests that touch packaging build the same files as workflow
+# artifacts without publishing anything.
+on:
+  push:
+    tags: ["v[0-9]*"]
+  pull_request:
+    paths: ["packaging/**", ".github/workflows/release.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    name: Linux packages
+    runs-on: ubuntu-latest
+    # Building on Debian 12 keeps the binary compatible with older distributions than
+    # the runner's own (it needs glibc 2.36 or lower).
+    container: rust:1-bookworm
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Check that the tag matches Cargo.toml
+        if: github.ref_type == 'tag'
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml)
+          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match version $version in Cargo.toml"
+            exit 1
+          fi
+      - name: Run workspace tests
+        run: cargo test --locked --workspace
+      - name: Build
+        run: cargo build --locked --release --bin rexeditor
+      - name: Package
+        run: |
+          python3 packaging/third-party-notices.py x86_64-unknown-linux-gnu dist/THIRD-PARTY-NOTICES.txt
+          packaging/linux/build-packages.sh
+      - name: Test the package
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ./dist/*.deb
+          /usr/bin/rexeditor --version
+      - uses: actions/upload-artifact@v7
+        with:
+          name: linux
+          path: |
+            dist/*.deb
+            dist/*.tar.gz
+          if-no-files-found: error
+
+  windows:
+    name: Windows installer
+    runs-on: windows-latest
+    env:
+      # Link the Visual C++ runtime in, so a clean Windows install can run the program.
+      RUSTFLAGS: -C target-feature=+crt-static
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Install stable Rust
+        run: rustup toolchain install stable --profile minimal --no-self-update
+      - name: Run workspace tests
+        run: cargo +stable test --locked --workspace
+      - name: Build
+        run: cargo +stable build --locked --release --bin rexeditor
+      - name: Package
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $version = [regex]::Match((Get-Content Cargo.toml -Raw), '(?m)^version = "(.+?)"').Groups[1].Value
+          python packaging/third-party-notices.py x86_64-pc-windows-msvc dist/THIRD-PARTY-NOTICES.txt
+          $makensis = "${env:ProgramFiles(x86)}\NSIS\makensis.exe"
+          if (-not (Test-Path $makensis)) { choco install nsis -y --no-progress }
+          & $makensis -V2 "-DVERSION=$version" packaging/windows/rexeditor.nsi
+      - name: Test the installer
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dir = "$env:LOCALAPPDATA\Programs\RexEditor"
+          function Run($file, $arguments) {
+            $p = Start-Process $file -ArgumentList $arguments -Wait -PassThru
+            if ($p.ExitCode -ne 0) { throw "$file exited with $($p.ExitCode)" }
+          }
+          Run (Get-Item dist/*-setup.exe).FullName '/S'
+          Run "$dir\rexeditor.exe" '--version'
+          Run "$dir\uninstall.exe" '/S'
+          # The uninstaller finishes in a second process.
+          for ($i = 0; $i -lt 30 -and (Test-Path $dir); $i++) { Start-Sleep 1 }
+          if (Test-Path $dir) { throw 'The uninstaller left files behind' }
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows
+          path: dist/*-setup.exe
+          if-no-files-found: error
+
+  publish:
+    name: Publish release
+    if: github.event_name == 'push'
+    needs: [linux, windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Create the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          cd dist
+          sha256sum * > ../SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes \
+            --title "RexEditor $GITHUB_REF_NAME" ./* ../SHA256SUMS

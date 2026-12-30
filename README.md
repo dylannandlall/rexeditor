@@ -146,6 +146,22 @@ folder, then install the `.vsix` with **Extensions: Install from VSIX...**.
 
 ---
 
+## Installing
+
+Download the latest version from the
+[Releases page](https://github.com/dylannandlall/rexeditor/releases):
+
+- **Windows 10/11 (x64):** run `rexeditor-<version>-windows-x64-setup.exe`. It installs for the
+  current user without administrator rights and adds a Start menu entry and an uninstaller. The
+  installer isn't code-signed, so SmartScreen may ask you to confirm (**More info → Run anyway**).
+- **Debian, Ubuntu, Kali and other Debian-based systems (x86-64):**
+  `sudo apt install ./rexeditor_<version>_amd64.deb`. Add `--no-install-recommends` on a server
+  to leave out the display libraries and use only the terminal UI.
+- **Other Linux distributions (x86-64, glibc 2.36 or newer):** unpack
+  `rexeditor-<version>-linux-x86_64.tar.gz` and run `rexeditor` from it.
+
+`rexeditor --version` prints the installed version. Each release includes a `SHA256SUMS` file.
+
 ## Building
 
 Use the current stable [Rust toolchain](https://rustup.rs/). The workspace uses the 2024
@@ -189,6 +205,23 @@ Install `zenity` with your distribution's package manager (for example `apt inst
 
 The Open dialog starts in the folder of the last file you opened (with that file preselected in
 the system dialog). This is remembered across runs in `~/.local/share/rexedit/gui-state.json`.
+
+### Making a release
+
+The version is set once, under `[workspace.package]` in `Cargo.toml`. To release:
+
+1. Change `version`, run `cargo check` so `Cargo.lock` follows, and merge that to `main`.
+2. Tag the merged commit and push the tag:
+
+   ```bash
+   git tag -a v0.1.0 -m "RexEditor 0.1.0"
+   git push origin v0.1.0
+   ```
+
+[The release workflow](.github/workflows/release.yml) then tests, builds and test-installs the
+Windows installer and Linux packages on GitHub's runners and publishes them. It stops if the tag
+and `Cargo.toml` disagree. To try the packaging without publishing, run the workflow by hand from
+the Actions tab. The packaging files are in `packaging/`.
 
 ### Terminal-only build
 

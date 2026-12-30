@@ -162,6 +162,11 @@ rexeditor/
 - At startup the TUI enables the kitty keyboard protocol (`DISAMBIGUATE_ESCAPE_CODES`) when `supports_keyboard_enhancement()` says the terminal has it (kitty, WezTerm, foot, Ghostty, Alacritty), so Ctrl+Shift+S also opens Save As there. The flags are popped on exit and from a panic hook. Verified with a pty-based kitty emulator; tmux/QTerminal-style terminals are unaffected.
 - `q` quits from the hex column in Overwrite/Insert mode too (it isn't a hex digit); in the ASCII column it stays a typeable letter. Ctrl+Q quits from anywhere.
 
+### ✅ Versioning and release packages
+- One version number: `[workspace.package] version` in `Cargo.toml` (`cli::VERSION`), shown by `--version`/`-V`, the GUI Help menu and the TUI help popup. Release tags are `v<version>`. The VS Code extension is versioned separately.
+- `.github/workflows/release.yml` runs on `v*` tags: Linux `.deb` + `.tar.gz` (built in `rust:1-bookworm` for glibc 2.36), Windows per-user NSIS installer (static CRT), then a GitHub release with `SHA256SUMS`. Manual runs and packaging PRs build without publishing.
+- `packaging/third-party-notices.py` collects crate and font licenses for distribution and fails on a crate that needs manual handling.
+
 ---
 
 ## 4. Future Milestones to Undertake

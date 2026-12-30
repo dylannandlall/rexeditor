@@ -50,6 +50,12 @@ fn main() -> ExitCode {
         print!("{}", cli::USAGE);
         return ExitCode::SUCCESS;
     }
+    if options.show_version {
+        #[cfg(windows)]
+        win_console::attach_parent();
+        println!("rexeditor {}", cli::VERSION);
+        return ExitCode::SUCCESS;
+    }
 
     let use_tui = match options.front_end {
         FrontEnd::Tui => true,

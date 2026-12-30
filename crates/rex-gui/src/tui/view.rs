@@ -1028,7 +1028,7 @@ fn render_help(frame: &mut Frame, app: &App) {
             .scroll((app.help_scroll.min(max_scroll), 0))
             .block(
                 Block::bordered()
-                    .title(" Keybindings ")
+                    .title(format!(" RexEditor {} · Keybindings ", crate::cli::VERSION))
                     .title_bottom(Line::from(" ↑/↓ scroll · Esc close ").right_aligned()),
             ),
         popup,

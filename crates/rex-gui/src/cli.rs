@@ -21,7 +21,12 @@ pub struct LaunchOptions {
     pub cli_error: Option<String>,
     pub front_end: FrontEnd,
     pub show_help: bool,
+    pub show_version: bool,
 }
+
+/// The release version, from `[workspace.package] version` in the root `Cargo.toml`.
+/// Release tags are this number with a `v` prefix.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub const USAGE: &str = "\
 RexEditor - hex editor and binary analysis workstation
@@ -35,6 +40,7 @@ Options:
   -o, --offset <OFFSET>  Jump to decimal or 0x-prefixed hex offset on open
       --tui              Run the terminal UI instead of the graphical window
   -h, --help             Print help
+  -V, --version          Print version
 ";
 
 pub fn parse_cli_args<I>(args: I) -> LaunchOptions
@@ -66,6 +72,8 @@ where
             opts.front_end = FrontEnd::Tui;
         } else if s == "-h" || s == "--help" {
             opts.show_help = true;
+        } else if s == "-V" || s == "--version" {
+            opts.show_version = true;
         } else {
             opts.paths.push(PathBuf::from(arg));
         }
@@ -146,6 +154,8 @@ mod tests {
         assert_eq!(opts.paths, vec![PathBuf::from("a.bin")]);
         assert_eq!(opts.initial_offset, Some(16));
         assert!(parse_cli_args(args(&["-h"])).show_help);
+        assert!(parse_cli_args(args(&["-V"])).show_version);
+        assert!(parse_cli_args(args(&["--version"])).show_version);
     }
 
     #[test]
