@@ -78,6 +78,7 @@ pub struct ByteBuffer {
     added: Arc<Vec<u8>>,
     pieces: Vec<Piece>,
     total_len: usize,
+    revision: u64,
 }
 
 impl Default for ByteBuffer {
@@ -113,6 +114,7 @@ impl ByteBuffer {
             added: Arc::new(Vec::new()),
             pieces,
             total_len,
+            revision: 0,
         }
     }
 
@@ -124,6 +126,11 @@ impl ByteBuffer {
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.total_len == 0
+    }
+
+    /// Changes on content edits (including undo/redo), independent of dirty state.
+    pub fn revision(&self) -> u64 {
+        self.revision
     }
 
     #[inline]
@@ -271,6 +278,7 @@ impl ByteBuffer {
         if previous == data {
             return previous;
         }
+        self.revision = self.revision.wrapping_add(1);
         self.delete_internal(offset, write_len);
         if self
             .original
@@ -299,6 +307,7 @@ impl ByteBuffer {
             return;
         }
         let offset = offset.min(self.total_len);
+        self.revision = self.revision.wrapping_add(1);
         self.insert_internal(offset, data);
     }
 
@@ -309,6 +318,7 @@ impl ByteBuffer {
         }
         let delete_len = len.min(self.total_len - offset);
         let removed = self.read_range(offset, delete_len);
+        self.revision = self.revision.wrapping_add(1);
         self.delete_internal(offset, delete_len);
         removed
     }
@@ -485,7 +495,9 @@ impl ByteBuffer {
         }
 
         let reloaded = BaseStorage::open(path)?;
+        let revision = self.revision;
         *self = Self::from_storage(reloaded);
+        self.revision = revision;
         Ok(())
     }
 

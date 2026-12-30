@@ -4,6 +4,8 @@ pub mod entropy;
 pub mod inspector;
 pub mod model;
 pub mod plugins;
+#[cfg(feature = "protocol")]
+pub mod protocol;
 pub mod python;
 pub mod search;
 

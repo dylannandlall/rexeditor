@@ -20,7 +20,8 @@ use rex_core::{
 };
 
 use crate::{
-    hex_viewport::{EditColumn, render_hex_viewport},
+    hex_viewport::{EditColumn, Highlights, render_hex_viewport},
+    protocol::ProtocolState,
     sidebar::{
         FieldEditorState, InspectorUiState, render_entropy_panel, render_fields_panel,
         render_inspector_panel,
@@ -117,6 +118,7 @@ fn python_continuation_indentation(line: &str) -> String {
 
 pub struct DocumentTab {
     pub doc: Document,
+    protocol: ProtocolState,
     pub active_column: EditColumn,
     pub inspector_state: InspectorUiState,
     pub field_editor: FieldEditorState,
@@ -130,6 +132,7 @@ impl DocumentTab {
     pub fn new(doc: Document) -> Self {
         Self {
             doc,
+            protocol: ProtocolState::default(),
             active_column: EditColumn::Hex,
             inspector_state: InspectorUiState::default(),
             field_editor: FieldEditorState::default(),
@@ -141,7 +144,7 @@ impl DocumentTab {
     }
 
     pub fn poll_workers(&mut self) -> bool {
-        let mut active = false;
+        let mut active = self.protocol.poll(&self.doc.buffer);
 
         let search_msgs: Vec<SearchMessage> = if let Some(worker) = &self.search.worker {
             let mut msgs = Vec::new();
@@ -602,6 +605,11 @@ impl RexEditorApp {
                     self.status_banner = err;
                 }
             }
+            PickerPurpose::LoadSchema => {
+                if let Err(err) = tab.protocol.load(&path) {
+                    tab.doc.status = err;
+                }
+            }
             PickerPurpose::LoadOverlay => {
                 tab.doc.status = tab.doc.load_overlay_from(&path).unwrap_or_else(|e| e);
             }
@@ -652,6 +660,22 @@ impl RexEditorApp {
                 let dir = self.picker_start_dir();
                 self.file_picker =
                     Some(FilePicker::new(PickerPurpose::SaveBinaryAs, &dir, Some(&name)));
+            }
+        }
+    }
+
+    fn load_schema_dialog(&mut self) {
+        match self.system_dialog(|| {
+            rfd::FileDialog::new()
+                .set_title("Load Kaitai Struct Schema")
+                .add_filter("Kaitai Struct", &["ksy"])
+                .pick_file()
+        }) {
+            Some(Some(path)) => self.apply_picked_file(PickerPurpose::LoadSchema, path),
+            Some(None) => {}
+            None => {
+                let dir = self.picker_start_dir();
+                self.file_picker = Some(FilePicker::new(PickerPurpose::LoadSchema, &dir, None));
             }
         }
     }
@@ -1524,6 +1548,19 @@ impl eframe::App for RexEditorApp {
                     }
                 });
 
+                if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+                    let mut load = false;
+                    ui.menu_button("Protocol", |ui| {
+                        load = tab.protocol.menu(ui);
+                        if load {
+                            ui.close_menu();
+                        }
+                    });
+                    if load {
+                        self.load_schema_dialog();
+                    }
+                }
+
                 ui.menu_button("Help", |ui| {
                     if ui.button("Help & Keybindings... (Ctrl+H)").clicked() {
                         ui.close_menu();
@@ -2143,13 +2180,12 @@ impl eframe::App for RexEditorApp {
                             let clip = ui.max_rect().intersect(ui.clip_rect());
                             ui.set_clip_rect(clip);
                             let tab = &mut self.tabs[active_idx];
-                            let matches = tab.search.matches.clone();
+                            let protocol = tab.protocol.visible(&tab.doc.buffer);
                             render_hex_viewport(
                                 ui,
                                 "hex_viewport_primary",
                                 &mut tab.doc,
-                                &matches,
-                                other_buf.as_ref(),
+                                Highlights { search: &tab.search.matches, diff: other_buf.as_ref(), protocol },
                                 &mut tab.active_column,
                                 &mut request_add_field_active,
                             );
@@ -2165,13 +2201,12 @@ impl eframe::App for RexEditorApp {
                             ui.set_clip_rect(clip);
                             let mut dummy_add = false;
                             let tab = &mut self.tabs[other_idx];
-                            let matches = tab.search.matches.clone();
+                            let protocol = tab.protocol.visible(&tab.doc.buffer);
                             render_hex_viewport(
                                 ui,
                                 "hex_viewport_secondary",
                                 &mut tab.doc,
-                                &matches,
-                                active_buf.as_ref(),
+                                Highlights { search: &tab.search.matches, diff: active_buf.as_ref(), protocol },
                                 &mut tab.active_column,
                                 &mut dummy_add,
                             );
@@ -2224,13 +2259,12 @@ impl eframe::App for RexEditorApp {
                     }
                 }
             } else if let Some(tab) = self.tabs.get_mut(self.active_tab) {
-                let matches = tab.search.matches.clone();
+                let protocol = tab.protocol.visible(&tab.doc.buffer);
                 render_hex_viewport(
                     ui,
                     "hex_viewport_primary",
                     &mut tab.doc,
-                    &matches,
-                    None,
+                    Highlights { search: &tab.search.matches, diff: None, protocol },
                     &mut tab.active_column,
                     &mut request_add_field_active,
                 );
@@ -2397,6 +2431,7 @@ fn render_help_contents(ui: &mut egui::Ui) {
                 "Ctrl + Alt + S",
                 "Save / export the active document's field overlay JSON to a custom path",
             ),
+            ("Protocol menu", "Toggle automatic field shading, choose a protocol or load a .ksy schema. Hover bytes to inspect fields."),
             ("Ctrl + H", "Toggle this Help & Keybindings popup"),
         ],
     );

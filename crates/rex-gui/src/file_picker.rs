@@ -50,6 +50,7 @@ pub enum PickerPurpose {
     OpenBinary,
     SaveBinaryAs,
     LoadOverlay,
+    LoadSchema,
     SaveOverlayAs,
 }
 
@@ -59,6 +60,7 @@ impl PickerPurpose {
             Self::OpenBinary => "Open Binary File",
             Self::SaveBinaryAs => "Save Binary As",
             Self::LoadOverlay => "Load Overlay JSON",
+            Self::LoadSchema => "Load Kaitai Struct Schema",
             Self::SaveOverlayAs => "Save Overlay JSON As",
         }
     }
@@ -66,7 +68,7 @@ impl PickerPurpose {
     fn action(self) -> &'static str {
         match self {
             Self::OpenBinary => "Open",
-            Self::LoadOverlay => "Load",
+            Self::LoadOverlay | Self::LoadSchema => "Load",
             Self::SaveBinaryAs | Self::SaveOverlayAs => "Save",
         }
     }
@@ -75,8 +77,12 @@ impl PickerPurpose {
         matches!(self, Self::SaveBinaryAs | Self::SaveOverlayAs)
     }
 
-    fn json_only(self) -> bool {
-        matches!(self, Self::LoadOverlay | Self::SaveOverlayAs)
+    fn extension(self) -> Option<&'static str> {
+        match self {
+            Self::LoadOverlay | Self::SaveOverlayAs => Some(".json"),
+            Self::LoadSchema => Some(".ksy"),
+            _ => None,
+        }
     }
 }
 
@@ -149,8 +155,8 @@ impl FilePicker {
     }
 
     /// Entries of the folder currently typed, filtered by the partial name. Directories
-    /// come first; dotfiles only show once a `.` is typed; overlay pickers list only
-    /// folders and `.json` files.
+    /// come first; dotfiles only show once a `.` is typed; overlay and schema pickers
+    /// filter files by extension.
     pub fn suggestions(&mut self) -> Vec<Entry> {
         let (dir_part, name_part) = split_input(&self.input);
         let dir = if dir_part.is_empty() {
@@ -179,13 +185,13 @@ impl FilePicker {
             });
             self.listing = Some((dir, entries));
         }
-        let json_only = self.purpose.json_only();
+        let extension = self.purpose.extension();
         let entries = &self.listing.as_ref().expect("listing was just filled").1;
         entries
             .iter()
             .filter(|e| e.name.starts_with(&name_part))
             .filter(|e| !e.name.starts_with('.') || name_part.starts_with('.'))
-            .filter(|e| e.is_dir || !json_only || e.name.to_lowercase().ends_with(".json"))
+            .filter(|e| e.is_dir || extension.is_none_or(|ext| e.name.to_lowercase().ends_with(ext)))
             .cloned()
             .collect()
     }
@@ -513,6 +519,17 @@ mod tests {
         let tree = Tree::new("json");
         let mut p = tree.picker(PickerPurpose::LoadOverlay);
         assert_eq!(names(&p.suggestions()), ["sub/", "notes.json"]);
+    }
+
+    #[test]
+    fn schema_picker_filters_and_loads_ksy() {
+        let tree = Tree::new("ksy");
+        let path = tree.0.join("packet.KSY");
+        std::fs::write(&path, "seq: [{id: length, type: u1}, {id: data, size: length}]").unwrap();
+        let mut picker = tree.picker(PickerPurpose::LoadSchema);
+        assert_eq!(names(&picker.suggestions()), ["sub/", "packet.KSY"]);
+        picker.input = path.display().to_string();
+        assert_eq!(picker.accept(), PickerOutcome::Chosen(path));
     }
 
     #[test]

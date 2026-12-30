@@ -53,6 +53,51 @@ Under the hood, a UI-agnostic Rust engine (`crates/rex-core`) drives both front 
 - Overlays are saved to JSON files outside the binary and restored automatically when you
   reopen the file, so annotations never modify the file you are analysing.
 
+### Protocol highlighting (GUI)
+
+The **Protocol** menu controls the active tab. **Auto-detect** starts enabled and checks the
+opening bytes for Ethernet (including one VLAN tag), ARP, IPv4, IPv6, TLS records, classic
+little-endian PCAP and PNG. You can select any of these formats manually, or choose **TCP**
+or **UDP** for a raw segment. Detection assumes the data starts at offset zero. For a raw IP
+packet, its declared length must match the buffer length.
+
+- Hover over the subtle background tints in either column to see field paths, byte ranges and
+  integer values. Bit fields sharing a byte appear together.
+- Uncheck **Highlight protocol fields** to hide the tints. Your own overlays stay independent
+  and take priority, as do selections, search matches and differences.
+- Parsing runs in the background and follows edits, undo and redo. Protocol choices and ranges
+  are local to the tab and never written to the binary or overlay JSON.
+
+Choose **Load Kaitai schema (.ksy)…** to interpret a local, self-contained
+[Kaitai Struct](https://kaitai.io/) schema. For example, save this as `message.ksy` and open it
+against the bytes `03 00 41 42 43 FF`. The length sets the payload to three bytes and the last
+byte is highlighted separately.
+
+```yaml
+meta:
+  id: message
+  endian: le
+seq:
+  - id: length
+    type: u2
+  - id: payload
+    size: length
+  - id: trailer
+    type: u1
+    if: length > 0
+```
+
+The built-in reader supports a subset of KSY for sequential layouts. It handles numeric and
+bit fields, fixed contents, sized and terminated data, nested types, bounded substreams,
+integer expressions, computed values, conditions, numeric switches and repeats by count,
+condition or end of stream. See the [bundled schemas](crates/rex-core/src/protocol/schemas)
+for examples. It does not resolve external imports, run processors, follow positioned instances
+or perform full schema validation. No compiler installation is required.
+
+Schemas are limited to 256 KiB and each parse to 100,000 field reads, with additional limits
+on nesting, expressions and scanning. Hover over the **!** beside the protocol name to see
+why parsing stopped. Completed fields remain visible.
+
 ### Analysis tools (GUI)
 - **Entropy view:** Shannon entropy plot and byte-frequency histogram, computed in the background.
 - **Python console:** a persistent Python 3 REPL for scripting against the open file. Edit

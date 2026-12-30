@@ -22,6 +22,8 @@ mod gui_state;
 #[cfg(feature = "gui")]
 mod hex_viewport;
 #[cfg(feature = "gui")]
+mod protocol;
+#[cfg(feature = "gui")]
 mod sidebar;
 #[cfg(feature = "gui")]
 mod theme;

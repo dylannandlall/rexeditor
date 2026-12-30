@@ -5,6 +5,7 @@
 //! a single hit-test map pointer positions to either the Hex or ASCII column.
 
 use egui::{Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, Vec2};
+use rex_core::protocol::Report;
 use rex_core::{ByteBuffer, CopyFormat, DisplayRow, Document, EditKind, Field, SearchMatch};
 
 use crate::theme::{byte_color32, field_color32, hex_byte_str, named_color32};
@@ -152,15 +153,30 @@ fn ascii_char(byte: u8) -> char {
     }
 }
 
+#[derive(Default)]
+pub struct Highlights<'a> {
+    pub search: &'a [SearchMatch],
+    pub diff: Option<&'a ByteBuffer>,
+    pub protocol: Option<(&'a str, &'a Report)>,
+}
+
+// Low-alpha washes only, leaving byte colors and user borders intact.
+const PROTOCOL_TINTS: [Color32; 4] = [
+    Color32::from_rgba_premultiplied(9, 19, 27, 30),
+    Color32::from_rgba_premultiplied(23, 13, 28, 30),
+    Color32::from_rgba_premultiplied(8, 24, 19, 30),
+    Color32::from_rgba_premultiplied(27, 18, 9, 30),
+];
+
 pub fn render_hex_viewport(
     ui: &mut egui::Ui,
     viewport_id: &str,
     doc: &mut Document,
-    search_matches: &[SearchMatch],
-    diff_other: Option<&ByteBuffer>,
+    highlights: Highlights<'_>,
     active_column: &mut EditColumn,
     request_add_field: &mut bool,
 ) {
+    let Highlights { search: search_matches, diff: diff_other, protocol } = highlights;
     // Strictly clip this viewport to its allocated region so side-by-side panes never overlap.
     let pane_clip = ui.max_rect().intersect(ui.clip_rect());
     ui.set_clip_rect(pane_clip);
@@ -255,6 +271,18 @@ pub fn render_hex_viewport(
                 EditColumn::Hex => EditColumn::Ascii,
                 EditColumn::Ascii => EditColumn::Hex,
             };
+        }
+        if let Some((name, report)) = protocol {
+            let (label, detail) = if let Some(warning) = &report.warning {
+                let label = egui::RichText::new(format!("! {name}")).color(ui.visuals().warn_fg_color);
+                (label, warning.as_str())
+            } else {
+                (egui::RichText::new(name).weak(), "Configure fields in the Protocol menu")
+            };
+            ui.scope(|ui| {
+                ui.set_max_width(140.0);
+                ui.add(egui::Label::new(label).truncate()).on_hover_text(detail);
+            });
         }
         let summary = match &doc.selection {
             Some(sel) if sel.anchor != sel.cursor => {
@@ -429,9 +457,8 @@ pub fn render_hex_viewport(
                             && offset + count == doc.buffer.len()
                             && count < bpr)
                             .then_some(count);
-                        for i in 0..count {
+                        for (i, &byte) in row_buf[..count].iter().enumerate() {
                             let abs = offset + i;
-                            let byte = row_buf[i];
                             let selected = doc.is_selected(abs);
                             let field = if doc.settings.show_overlays {
                                 doc.fields.iter().find(|f| f.visible && f.contains(abs))
@@ -450,6 +477,10 @@ pub fn render_hex_viewport(
                                 field
                                     .and_then(|f| f.background)
                                     .map(|c| field_color32(c).gamma_multiply(0.45))
+                                    .or_else(|| {
+                                        let idx = protocol?.1.index_at(abs)?;
+                                        Some(PROTOCOL_TINTS[idx % PROTOCOL_TINTS.len()])
+                                    })
                             };
                             let fg = if selected {
                                 Color32::WHITE
@@ -608,20 +639,21 @@ pub fn render_hex_viewport(
                             }
                         }
 
-                        // ---- Hover tooltip for overlay fields ----
+                        // ---- Combine user and protocol field details on hover ----
                         if resp.hovered()
-                            && doc.settings.show_overlays
+                            && (doc.settings.show_overlays || protocol.is_some())
                             && let Some(pos) = ui.input(|i| i.pointer.hover_pos())
                             && let Some((col, _)) = lay.hit_test(pos.x)
                             && col < count
                         {
                             let hovered_off = offset + col;
-                            if let Some(f) = doc
+                            let mut tip = String::new();
+                            if doc.settings.show_overlays && let Some(f) = doc
                                 .fields
                                 .iter()
                                 .find(|f| f.visible && f.contains(hovered_off))
                             {
-                                let tip = if f.description.is_empty() {
+                                tip = if f.description.is_empty() {
                                     format!(
                                         "Field: {}\nRange: 0x{:X}..0x{:X} ({} bytes)",
                                         f.name,
@@ -639,6 +671,28 @@ pub fn render_hex_viewport(
                                         f.description
                                     )
                                 };
+                            }
+                            if let Some((name, report)) = protocol {
+                                for f in report.at(hovered_off) {
+                                    if !tip.is_empty() {
+                                        tip.push('\n');
+                                    }
+                                    tip.push_str(name);
+                                    if let Some(ty) = &f.enclosing_type {
+                                        tip.push_str(&format!(" / {ty}"));
+                                    }
+                                    tip.push_str(&format!(" · {}", f.path));
+                                    if let Some(value) = f.value {
+                                        tip.push_str(&format!(" = {value}"));
+                                    }
+                                    tip.push_str(&format!(
+                                        "\n0x{:X}..0x{:X} ({} {})",
+                                        f.range.start, f.range.end - 1, f.range.len(),
+                                        if f.range.len() == 1 { "byte" } else { "bytes" }
+                                    ));
+                                }
+                            }
+                            if !tip.is_empty() {
                                 resp.clone().on_hover_text(tip);
                             }
                         }
@@ -863,7 +917,7 @@ mod tests {
 
     fn draw(h: &mut Harness, doc: &mut Document, column: &mut EditColumn) -> FullOutput {
         let mut add = false;
-        h.frame(|ui| render_hex_viewport(ui, "hex_viewport_primary", doc, &[], None, column, &mut add))
+        h.frame(|ui| render_hex_viewport(ui, "hex_viewport_primary", doc, Highlights::default(), column, &mut add))
     }
 
     /// Stroke, fill and text colors used in a frame.
@@ -906,6 +960,48 @@ mod tests {
         assert!(!lines.contains(&red));
         assert!(!texts.contains(&green));
         assert!(!fills.contains(&blue_bg));
+    }
+
+    #[test]
+    fn protocol_tints_both_columns_below_other_highlights() {
+        let mut doc = Document::from_bytes("t.bin".into(), vec![0; 10]);
+        doc.select_offset(0, false);
+        doc.add_field(Field {
+            background: Some(FieldColor::Blue),
+            ..field(1, 1)
+        });
+        let report = rex_core::protocol::parse(
+            &doc.buffer,
+            "seq: [{id: first, size: 5}, {id: second, size: 5}]",
+            None,
+        ).unwrap();
+        let mut other = doc.buffer.clone();
+        other.overwrite(3, &[1]);
+        let mut h = Harness::new(900.0, 400.0);
+        let mut column = EditColumn::Hex;
+        let mut render = |doc: &mut Document, enabled: bool| {
+            let out = h.frame(|ui| {
+                let highlights = Highlights {
+                    search: &[SearchMatch { start: 2, end: 2 }],
+                    diff: Some(&other),
+                    protocol: enabled.then_some(("Demo", &report)),
+                };
+                render_hex_viewport(ui, "test", doc, highlights, &mut column, &mut false);
+            });
+            colors(&out).1
+        };
+        render(&mut doc, true);
+        let fills = render(&mut doc, true);
+        for color in [SELECTION_BG, SEARCH_BG, DIFF_BG,
+            field_color32(FieldColor::Blue).gamma_multiply(0.45), PROTOCOL_TINTS[0]] {
+            assert_eq!(fills.iter().filter(|&&c| c == color).count(), 2, "{color:?}");
+        }
+        assert_eq!(fills.iter().filter(|&&c| c == PROTOCOL_TINTS[1]).count(), 10);
+        doc.settings.show_overlays = false;
+        let fills = render(&mut doc, true);
+        assert_eq!(fills.iter().filter(|&&c| c == PROTOCOL_TINTS[0]).count(), 4);
+        assert!(!render(&mut doc, false).iter().any(|c| PROTOCOL_TINTS.contains(c)));
+        assert_eq!(doc.fields.len(), 1);
     }
 
     #[test]
