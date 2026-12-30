@@ -61,6 +61,7 @@ rexeditor/
 ## 3. Completed Milestones & History
 
 ### Kaitai Struct protocol highlighting (GUI)
+- GIF89a has a dedicated signature and schema for packed flags, variable palettes, frame descriptors, extensions and image sub-blocks. The reader resolves enum labels and checks numeric `valid.any-of` lists. Fields sharing a final byte share a span index for tinting. The two-frame GIF in `crates/rex-core/tests/fixtures/` exercises the parser and GUI.
 - The GUI enables the optional `rex-core/protocol` feature. `kaitai-ksy` and `kaitai-expr` parse self-contained KSY and expressions. The bounded reader walks the piece table and emits sorted leaf ranges. See README for supported layouts and limits.
 - `DocumentTab` owns `ProtocolState`. The Protocol menu toggles shading, overrides detection or loads a local schema. Workers read snapshots and results are checked against `ByteBuffer::revision()` after edits. Both split panes use the same hex and ASCII tint and tooltip rendering. These fields never enter `Document.fields` or the overlay JSON.
 

@@ -21,6 +21,11 @@ const ETHERNET: Builtin = network("Ethernet", Some("ethernet"));
 const IPV4: Builtin = network("IPv4", Some("ipv4"));
 const IPV6: Builtin = network("IPv6", Some("ipv6"));
 const ARP: Builtin = network("ARP", Some("arp"));
+const GIF89A: Builtin = Builtin {
+    name: "GIF89a",
+    schema: include_str!("schemas/gif89a.ksy"),
+    entry: None,
+};
 const PNG: Builtin = Builtin {
     name: "PNG",
     schema: include_str!("schemas/png.ksy"),
@@ -42,6 +47,7 @@ pub const BUILTINS: &[Builtin] = &[
     TLS,
     PCAP,
     PNG,
+    GIF89A,
 ];
 
 /// Only inspect a small prefix. A port number alone isn't a reliable signature.
@@ -50,6 +56,9 @@ pub fn detect(buffer: &ByteBuffer) -> Option<Builtin> {
     let len = buffer.len();
     let n = buffer.copy_range(0, &mut head);
     let data = &head[..n];
+    if data.starts_with(b"GIF89a") {
+        return Some(GIF89A);
+    }
     if data.starts_with(b"\x89PNG\r\n\x1a\n") {
         return Some(PNG);
     }

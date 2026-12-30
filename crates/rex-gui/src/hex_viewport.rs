@@ -478,8 +478,9 @@ pub fn render_hex_viewport(
                                     .and_then(|f| f.background)
                                     .map(|c| field_color32(c).gamma_multiply(0.45))
                                     .or_else(|| {
-                                        let idx = protocol?.1.index_at(abs)?;
-                                        Some(PROTOCOL_TINTS[idx % PROTOCOL_TINTS.len()])
+                                        let (_, report) = protocol?;
+                                        let field = &report.fields[report.index_at(abs)?];
+                                        Some(PROTOCOL_TINTS[field.span_index % PROTOCOL_TINTS.len()])
                                     })
                             };
                             let fg = if selected {
@@ -684,6 +685,9 @@ pub fn render_hex_viewport(
                                     tip.push_str(&format!(" · {}", f.path));
                                     if let Some(value) = f.value {
                                         tip.push_str(&format!(" = {value}"));
+                                    }
+                                    if let Some(label) = &f.enum_label {
+                                        tip.push_str(&format!(" ({label})"));
                                     }
                                     tip.push_str(&format!(
                                         "\n0x{:X}..0x{:X} ({} {})",
@@ -1002,6 +1006,39 @@ mod tests {
         assert_eq!(fills.iter().filter(|&&c| c == PROTOCOL_TINTS[0]).count(), 4);
         assert!(!render(&mut doc, false).iter().any(|c| PROTOCOL_TINTS.contains(c)));
         assert_eq!(doc.fields.len(), 1);
+    }
+
+    #[test]
+    fn gif89a_packed_flags_and_next_byte_have_distinct_tints() {
+        let bytes = include_bytes!("../../rex-core/tests/fixtures/two-frames.gif");
+        let mut doc = Document::from_bytes("sample.bin".into(), bytes.to_vec());
+        doc.selection = None;
+        let gif = rex_core::protocol::detect(&doc.buffer).unwrap();
+        let report = rex_core::protocol::parse(&doc.buffer, gif.schema, gif.entry).unwrap();
+        let mut h = Harness::new(900.0, 400.0);
+        let mut column = EditColumn::Hex;
+        let mut render = || {
+            h.frame(|ui| {
+                let highlights = Highlights {
+                    protocol: Some((gif.name, &report)),
+                    ..Default::default()
+                };
+                render_hex_viewport(ui, "test", &mut doc, highlights, &mut column, &mut false);
+            })
+        };
+        render();
+        let out = render();
+        assert!(find_text(&out, "GIF89a").is_some());
+        let tints: Vec<_> = colors(&out)
+            .1
+            .into_iter()
+            .filter(|c| PROTOCOL_TINTS.contains(c))
+            .collect();
+        // Each byte produces consecutive hex and ASCII fills.
+        for i in [10, 51, 65, 74, 88] {
+            assert_eq!(tints[2 * i], tints[2 * i + 1]);
+            assert_ne!(tints[2 * i], tints[2 * (i + 1)], "byte {i}");
+        }
     }
 
     #[test]

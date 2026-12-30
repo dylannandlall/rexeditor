@@ -151,3 +151,91 @@ fn large_unknown_files_are_not_treated_as_raw_ip() {
         assert!(detect(&ByteBuffer::from_bytes(vec![b; 100_000])).is_none());
     }
 }
+
+// Hand-packed GIF89a with two one-pixel frames. The second frame has a local
+// palette and its LZW stream is split across two one-byte data sub-blocks.
+const GIF: &[u8] = include_bytes!("../../tests/fixtures/two-frames.gif");
+
+#[test]
+fn gif89a_highlights_animation_and_stops_at_the_trailer() {
+    let mut data = GIF.to_vec();
+    data.extend_from_slice(b"extra");
+    let r = detected(data, "GIF89a");
+    assert!((0..GIF.len()).all(|i| !r.at(i).is_empty()));
+    assert!(r.at(GIF.len()).is_empty());
+    assert_eq!(r.at(0)[0].path, "signature");
+    assert_eq!(r.at(3)[0].path, "version");
+    assert_eq!(r.at(10).len(), 4);
+    assert_eq!(r.at(13)[0].range, 13..19);
+    assert_eq!(r.at(20)[0].enum_label.as_deref(), Some("application"));
+    assert_eq!(r.at(22)[0].range, 22..30);
+    assert_eq!(r.at(39)[0].enum_label.as_deref(), Some("comment"));
+    // The semicolon inside the comment is data, not the trailer.
+    assert_eq!(r.at(42)[0].range, 41..44);
+    assert_eq!(r.at(45)[0].range, 45..47);
+    assert_eq!(r.at(52)[0].value, Some(10));
+    assert_eq!(r.at(74)[1].value, Some(2));
+    assert_eq!(r.at(74)[3].value, Some(1));
+    assert_eq!(r.at(75)[0].value, Some(20));
+    assert_eq!(r.at(89)[0].range, 89..101);
+    assert_eq!(
+        r.at(105)[0].path,
+        "blocks[5].body.image_data.chunks[1].data"
+    );
+    assert_eq!(r.at(106)[0].value, Some(0));
+    assert_eq!(r.at(107)[0].enum_label.as_deref(), Some("trailer"));
+}
+
+#[test]
+fn gif89a_color_table_flag_and_size_move_following_fields() {
+    for (flags, size) in [(0x07, 0), (0x80, 6), (0x87, 768)] {
+        let mut bytes = GIF[..13].to_vec();
+        bytes[10] = flags;
+        bytes.resize(13 + size, 0);
+        bytes.extend_from_slice(&GIF[19..]);
+        let r = detected(bytes, "GIF89a");
+        if size > 0 {
+            assert_eq!(r.at(13)[0].range, 13..13 + size);
+        }
+        assert_eq!(r.at(13 + size)[0].path, "blocks[0].marker");
+    }
+}
+
+#[test]
+fn gif89a_plain_text_and_unknown_extensions_consume_their_sub_blocks() {
+    let mut bytes = GIF[..19].to_vec();
+    bytes.extend_from_slice(&[
+        0x21, 0x01, 12, 0, 0, 0, 0, 1, 0, 1, 0, 1, 1, 0, 1, 1, b'X', 0,
+    ]);
+    bytes.extend_from_slice(&[0x21, 0xee, 2, 0x3b, 0x21, 0, 0x3b]);
+    let r = detected(bytes, "GIF89a");
+    assert_eq!(r.at(22)[0].path, "blocks[0].body.payload.grid_left");
+    assert_eq!(
+        r.at(35)[0].path,
+        "blocks[0].body.payload.text.chunks[0].data"
+    );
+    assert_eq!(r.at(40)[0].range, 40..42);
+    assert_eq!(r.at(43)[0].enum_label.as_deref(), Some("trailer"));
+}
+
+#[test]
+fn gif89a_rejects_bad_markers_and_truncated_blocks() {
+    for magic in [b"GIF87a", b"GIF89b"] {
+        let mut bytes = GIF.to_vec();
+        bytes[..6].copy_from_slice(magic);
+        assert!(detect(&ByteBuffer::from_bytes(bytes)).is_none());
+    }
+    let gif = detect(&ByteBuffer::from_bytes(GIF)).unwrap();
+    for end in 6..GIF.len() {
+        let report = parse(&ByteBuffer::from_bytes(&GIF[..end]), gif.schema, None).unwrap();
+        assert!(report.warning.is_some(), "missing warning at {end}");
+        assert!(report.fields.iter().all(|f| f.range.end <= end));
+    }
+    for (offset, bad_byte) in [(19, 0x23), (50, 5), (55, 1), (67, 255)] {
+        let mut bytes = ByteBuffer::from_bytes(GIF);
+        bytes.overwrite(offset, &[bad_byte]);
+        let r = parse(&bytes, gif.schema, None).unwrap();
+        assert!(r.warning.is_some());
+        assert!(r.at(offset + 1).is_empty());
+    }
+}

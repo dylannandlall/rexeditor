@@ -16,7 +16,10 @@ pub struct Field {
     pub path: String,
     pub enclosing_type: Option<String>,
     pub range: Range<usize>,
+    /// Ordinal of the visible byte span. Multiple packed fields may share it.
+    pub span_index: usize,
     pub value: Option<i128>,
+    pub enum_label: Option<String>,
 }
 
 #[derive(Debug, Default)]
@@ -194,6 +197,14 @@ impl Reader<'_> {
         usize::try_from(self.number(scope, &expr.0)?).map_err(|_| "invalid length".into())
     }
 
+    fn case_value(&mut self, scope: &Scope, key: &Value) -> Result<i128> {
+        self.spend(1)?;
+        match key.as_i64() {
+            Some(n) => Ok(n as i128),
+            None => self.number(scope, key.as_str().ok_or("expected numeric case")?),
+        }
+    }
+
     fn field_type<'a>(&mut self, scope: &Scope, ty: Option<&'a Value>) -> Result<Option<&'a str>> {
         let Some(ty) = ty else { return Ok(None) };
         if let Some(name) = ty.as_str() {
@@ -210,18 +221,11 @@ impl Reader<'_> {
             .ok_or("expected switch cases")?;
         let mut fallback = None;
         for (key, value) in cases {
-            self.spend(1)?;
             let name = value.as_str().ok_or("expected a type name")?;
             if key.as_str() == Some("_") {
                 fallback = Some(name);
-            } else {
-                let case = match key.as_i64() {
-                    Some(n) => n as i128,
-                    None => self.number(scope, key.as_str().ok_or("expected numeric case")?)?,
-                };
-                if case == tag {
-                    return Ok(Some(name));
-                }
+            } else if self.case_value(scope, key)? == tag {
+                return Ok(Some(name));
             }
         }
         Ok(fallback)
@@ -250,8 +254,7 @@ impl Reader<'_> {
         {
             let bit_start = start - usize::from(self.bits_left != 0);
             let value = self.bits(scope, width)?;
-            self.record(scope, bit_start, Some(value));
-            return Ok(());
+            return self.record(scope, attr, bit_start, Some(value));
         }
         self.bits_left = 0;
         if let Some(name) = ty
@@ -361,8 +364,7 @@ impl Reader<'_> {
         } else if attr.ty.is_none() || ty.is_some() {
             return Err("expected type or size".into());
         }
-        self.record(scope, start, value);
-        Ok(())
+        self.record(scope, attr, start, value)
     }
 
     fn bits(&mut self, scope: &Scope, width: u8) -> Result<i128> {
@@ -389,18 +391,60 @@ impl Reader<'_> {
         Ok(n)
     }
 
-    fn record(&mut self, scope: &Scope, start: usize, value: Option<i128>) {
+    fn record(
+        &mut self,
+        scope: &Scope,
+        attr: &Attr,
+        start: usize,
+        value: Option<i128>,
+    ) -> Result<()> {
+        let mut enum_label = None;
         if let Some(n) = value {
+            // An invalid discriminator can desynchronize every following record.
+            if let Some(cases) = attr.valid.as_ref().and_then(|v| v.get("any-of")) {
+                let mut matched = false;
+                for key in cases.as_sequence().ok_or("expected any-of list")? {
+                    if n == self.case_value(scope, key)? {
+                        matched = true;
+                        break;
+                    }
+                }
+                if !matched {
+                    return Err(format!("unexpected value {n} at 0x{start:X}"));
+                }
+            }
+            if let Some(name) = &attr.enum_
+                && let Some(items) = scope
+                    .spec
+                    .enums
+                    .get(name)
+                    .or_else(|| self.root.enums.get(name))
+                && let Ok(key) = i64::try_from(n)
+                && let Some(item) = items.get(&Value::from(key))
+            {
+                enum_label = item
+                    .as_str()
+                    .or_else(|| item.get("id")?.as_str())
+                    .map(|label| label.chars().take(128).collect());
+            }
             self.values.insert(scope.current.clone(), n);
         }
         if self.pos > start {
+            // Only advance the span when a field reaches a new byte. The
+            // individual bit fields remain available to the hover tooltip.
+            let span_index = self.fields.last().map_or(0, |previous| {
+                previous.span_index + usize::from(self.pos > previous.range.end)
+            });
             self.fields.push(Field {
+                span_index,
                 path: scope.current.clone(),
                 enclosing_type: scope.enclosing_type.map(str::to_owned),
                 range: start..self.pos,
                 value,
+                enum_label,
             });
         }
+        Ok(())
     }
 }
 

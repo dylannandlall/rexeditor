@@ -57,7 +57,7 @@ Under the hood, a UI-agnostic Rust engine (`crates/rex-core`) drives both front 
 
 The **Protocol** menu controls the active tab. **Auto-detect** starts enabled and checks the
 opening bytes for Ethernet (including one VLAN tag), ARP, IPv4, IPv6, TLS records, classic
-little-endian PCAP and PNG. You can select any of these formats manually, or choose **TCP**
+little-endian PCAP, PNG and GIF89a. You can select a format manually, or choose **TCP**
 or **UDP** for a raw segment. Detection assumes the data starts at offset zero. For a raw IP
 packet, its declared length must match the buffer length.
 
@@ -67,6 +67,13 @@ packet, its declared length must match the buffer length.
   and take priority, as do selections, search matches and differences.
 - Parsing runs in the background and follows edits, undo and redo. Protocol choices and ranges
   are local to the tab and never written to the binary or overlay JSON.
+
+To try GIF89a, open the [two-frame test file](crates/rex-core/tests/fixtures/two-frames.gif).
+Hover over offset `0x0A` to inspect the four packed screen flags. The global color table spans
+six bytes from `0x0D`. The second frame has a 12-byte local color table at `0x59`. The reader
+follows image descriptors, extension blocks and length-prefixed data through the trailer.
+It highlights the compressed image bytes without decoding pixels. GIF87a is a separate version
+and does not trigger this schema.
 
 Choose **Load Kaitai schema (.ksy)…** to interpret a local, self-contained
 [Kaitai Struct](https://kaitai.io/) schema. For example, save this as `message.ksy` and open it
@@ -89,7 +96,7 @@ seq:
 
 The built-in reader supports a subset of KSY for sequential layouts. It handles numeric and
 bit fields, fixed contents, sized and terminated data, nested types, bounded substreams,
-integer expressions, computed values, conditions, numeric switches and repeats by count,
+integer expressions, computed values, conditions, enum labels, numeric switches and repeats by count,
 condition or end of stream. See the [bundled schemas](crates/rex-core/src/protocol/schemas)
 for examples. It does not resolve external imports, run processors, follow positioned instances
 or perform full schema validation. No compiler installation is required.
