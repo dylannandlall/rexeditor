@@ -610,8 +610,10 @@ mod tests {
     #[test]
     fn save_picker_prefills_the_file_name() {
         let tree = Tree::new("prefill");
-        let p = FilePicker::new(PickerPurpose::SaveBinaryAs, &tree.0, Some("fw.bin"));
+        let dir = std::fs::canonicalize(&tree.0).unwrap();
+        let mut p = FilePicker::new(PickerPurpose::SaveBinaryAs, &dir, Some("fw.bin"));
         assert!(p.input.ends_with("/fw.bin"));
+        assert_eq!(p.accept(), PickerOutcome::Chosen(dir.join("fw.bin")));
     }
 
     fn frame(h: &mut Harness, p: &mut FilePicker) -> PickerOutcome {

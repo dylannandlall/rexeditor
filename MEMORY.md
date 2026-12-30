@@ -9,6 +9,11 @@
 
 **`rexeditor`** (`c:\Users\dylan\Code\rexeditor`) is a high-performance desktop GUI hex editor and binary analysis workstation written in Rust (`edition = "2024"`). It evolved from the terminal-based [`rexedit`](file:///c:/Users/dylan/Code/rexedit) TUI editor into a two-crate workspace separating a headless, UI-agnostic binary engine (`rex-core`) from an immediate-mode OpenGL desktop GUI (`rex-gui` built on `eframe` / `egui` 0.31).
 
+### Programmatic interfaces
+
+- Rust callers can use `ByteBuffer` for byte ranges, edits and streaming output, `search` for binary queries, and the optional `protocol` module for Kaitai field ranges. `Document` adds undo and overlays but includes editor state and automatic overlay persistence.
+- The CLI launches a GUI or TUI session with optional files and an offset. The GUI provides Python buffer snapshots and Inspector plugins that read selection bytes from stdin and return one text value. There are no headless CLI subcommands or public service endpoints.
+
 ### Core Design Goals
 1. **Zero-Stall Multi-GB File Handling:** Files $\ge 4\text{ MiB}$ are memory-mapped read-only via `memmap2::Mmap` and edited non-destructively in memory using a Piece Table (`ByteBuffer`), avoiding loading or cloning huge buffers into RAM.
 2. **60+ FPS Virtualized Viewport & 0% Idle CPU:** Only visible rows in the scroll viewport are projected ($O(1)$ uncompressed row math; $O(\log R)$ binary search over `CollapsedRun`s when repeated-row compression is enabled) and rendered in a single `egui::Painter` pass. The GUI is strictly reactive and sleeps at 0% CPU when no background worker is active.
@@ -59,6 +64,12 @@ rexeditor/
 ---
 
 ## 3. Completed Milestones & History
+
+### Windows and Linux builds
+
+- `.github/workflows/build.yml` builds the default GUI and TUI release and runs the workspace tests on native Windows and Linux runners for pushes and pull requests. Use stable Rust and the checked-in lockfile. See the README for native prerequisites.
+- Before opening the pull request, both x64 release builds linked successfully (native Linux and Windows via LLVM-MinGW). All 138 Linux tests passed, and the Windows MSVC target passed `cargo check --workspace --all-targets`.
+- Windows returns verbatim paths from `std::fs::canonicalize`. The built-in file picker appends forward slashes, so `paths::expand_path` converts them to backslashes for verbatim paths before filesystem access. The Save As test exercises a canonicalized folder.
 
 ### Kaitai Struct protocol highlighting (GUI)
 - GIF89a has a dedicated signature and schema for packed flags, variable palettes, frame descriptors, extensions and image sub-blocks. The reader resolves enum labels and checks numeric `valid.any-of` lists. Fields sharing a final byte share a span index for tinting. The two-frame GIF in `crates/rex-core/tests/fixtures/` exercises the parser and GUI.

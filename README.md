@@ -148,11 +148,21 @@ folder, then install the `.vsix` with **Extensions: Install from VSIX...**.
 
 ## Building
 
-You need a recent stable Rust toolchain (the workspace uses the 2024 edition).
+Use the current stable [Rust toolchain](https://rustup.rs/). The workspace uses the 2024
+edition and the locked Linux dependencies require at least Rust 1.89.
+
+- On **Windows**, use the default MSVC toolchain with the **Desktop development with C++**
+  workload in Visual Studio Build Tools, including the Windows SDK.
+- On **Linux**, install a C compiler and linker (for example, `build-essential` on Debian or
+  Ubuntu).
+
+Run these commands from the repository root. The default build includes both the GUI and
+terminal UI. [GitHub Actions](.github/workflows/build.yml) runs the same build and tests on
+native Linux and Windows runners.
 
 ```bash
-cargo test --workspace
-cargo build --release --bin rexeditor
+cargo build --locked --release --bin rexeditor
+cargo test --locked --workspace
 ```
 
 ### Running
@@ -212,7 +222,7 @@ distribution (and on Windows and macOS).
 2. **Copy the whole `rexeditor` folder**, including `vendor/`, to the offline machine (for
    example `tar czf rexeditor-offline.tar.gz rexeditor` and a USB drive).
 
-3. **Make sure Rust 1.85 or newer is installed on the offline machine** (`cargo --version`). If
+3. **Install the same stable Rust version on the offline machine** (`rustc --version`). If
    your distribution's packaged Rust is older, use a standalone installer from
    [Rust's other installation methods](https://forge.rust-lang.org/infra/other-installation-methods.html)
    page ("Standalone installers"), which installs without a network connection. With rustup, run
