@@ -6,7 +6,12 @@ authors.workspace = true
 license.workspace = true
 description = "Headless binary editing and analysis engine for rexeditor"
 
+[features]
+protocol = ["dep:kaitai-ksy", "dep:kaitai-expr"]
+
 [dependencies]
+kaitai-ksy = { version = "0.1.4", optional = true }
+kaitai-expr = { version = "0.1.4", optional = true }
 memmap2.workspace = true
 memchr.workspace = true
 regex.workspace = true

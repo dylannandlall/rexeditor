@@ -53,6 +53,58 @@ Under the hood, a UI-agnostic Rust engine (`crates/rex-core`) drives both front 
 - Overlays are saved to JSON files outside the binary and restored automatically when you
   reopen the file, so annotations never modify the file you are analysing.
 
+### Protocol highlighting (GUI)
+
+The **Protocol** menu controls the active tab. **Auto-detect** starts enabled and checks the
+opening bytes for Ethernet (including one VLAN tag), ARP, IPv4, IPv6, TLS records, classic
+little-endian PCAP, PNG and GIF89a. You can select a format manually, or choose **TCP**
+or **UDP** for a raw segment. Detection assumes the data starts at offset zero. For a raw IP
+packet, its declared length must match the buffer length.
+
+- Hover over the subtle background tints in either column to see field paths, byte ranges and
+  integer values. Bit fields sharing a byte appear together.
+- Uncheck **Highlight protocol fields** to hide the tints. Your own overlays stay independent
+  and take priority, as do selections, search matches and differences.
+- Parsing runs in the background and follows edits, undo and redo. Protocol choices and ranges
+  are local to the tab and never written to the binary or overlay JSON.
+
+To try GIF89a, open the [two-frame test file](crates/rex-core/tests/fixtures/two-frames.gif).
+Hover over offset `0x0A` to inspect the four packed screen flags. The global color table spans
+six bytes from `0x0D`. The second frame has a 12-byte local color table at `0x59`. The reader
+follows image descriptors, extension blocks and length-prefixed data through the trailer.
+It highlights the compressed image bytes without decoding pixels. GIF87a is a separate version
+and does not trigger this schema.
+
+Choose **Load Kaitai schema (.ksy)…** to interpret a local, self-contained
+[Kaitai Struct](https://kaitai.io/) schema. For example, save this as `message.ksy` and open it
+against the bytes `03 00 41 42 43 FF`. The length sets the payload to three bytes and the last
+byte is highlighted separately.
+
+```yaml
+meta:
+  id: message
+  endian: le
+seq:
+  - id: length
+    type: u2
+  - id: payload
+    size: length
+  - id: trailer
+    type: u1
+    if: length > 0
+```
+
+The built-in reader supports a subset of KSY for sequential layouts. It handles numeric and
+bit fields, fixed contents, sized and terminated data, nested types, bounded substreams,
+integer expressions, computed values, conditions, enum labels, numeric switches and repeats by count,
+condition or end of stream. See the [bundled schemas](crates/rex-core/src/protocol/schemas)
+for examples. It does not resolve external imports, run processors, follow positioned instances
+or perform full schema validation. No compiler installation is required.
+
+Schemas are limited to 256 KiB and each parse to 100,000 field reads, with additional limits
+on nesting, expressions and scanning. Hover over the **!** beside the protocol name to see
+why parsing stopped. Completed fields remain visible.
+
 ### Analysis tools (GUI)
 - **Entropy view:** Shannon entropy plot and byte-frequency histogram, computed in the background.
 - **Python console:** a persistent Python 3 REPL for scripting against the open file. Edit
@@ -96,11 +148,21 @@ folder, then install the `.vsix` with **Extensions: Install from VSIX...**.
 
 ## Building
 
-You need a recent stable Rust toolchain (the workspace uses the 2024 edition).
+Use the current stable [Rust toolchain](https://rustup.rs/). The workspace uses the 2024
+edition and the locked Linux dependencies require at least Rust 1.89.
+
+- On **Windows**, use the default MSVC toolchain with the **Desktop development with C++**
+  workload in Visual Studio Build Tools, including the Windows SDK.
+- On **Linux**, install a C compiler and linker (for example, `build-essential` on Debian or
+  Ubuntu).
+
+Run these commands from the repository root. The default build includes both the GUI and
+terminal UI. [GitHub Actions](.github/workflows/build.yml) runs the same build and tests on
+native Linux and Windows runners.
 
 ```bash
-cargo test --workspace
-cargo build --release --bin rexeditor
+cargo build --locked --release --bin rexeditor
+cargo test --locked --workspace
 ```
 
 ### Running
@@ -160,7 +222,7 @@ distribution (and on Windows and macOS).
 2. **Copy the whole `rexeditor` folder**, including `vendor/`, to the offline machine (for
    example `tar czf rexeditor-offline.tar.gz rexeditor` and a USB drive).
 
-3. **Make sure Rust 1.85 or newer is installed on the offline machine** (`cargo --version`). If
+3. **Install the same stable Rust version on the offline machine** (`rustc --version`). If
    your distribution's packaged Rust is older, use a standalone installer from
    [Rust's other installation methods](https://forge.rust-lang.org/infra/other-installation-methods.html)
    page ("Standalone installers"), which installs without a network connection. With rustup, run

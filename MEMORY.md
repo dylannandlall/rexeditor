@@ -9,6 +9,11 @@
 
 **`rexeditor`** (`c:\Users\dylan\Code\rexeditor`) is a high-performance desktop GUI hex editor and binary analysis workstation written in Rust (`edition = "2024"`). It evolved from the terminal-based [`rexedit`](file:///c:/Users/dylan/Code/rexedit) TUI editor into a two-crate workspace separating a headless, UI-agnostic binary engine (`rex-core`) from an immediate-mode OpenGL desktop GUI (`rex-gui` built on `eframe` / `egui` 0.31).
 
+### Programmatic interfaces
+
+- Rust callers can use `ByteBuffer` for byte ranges, edits and streaming output, `search` for binary queries, and the optional `protocol` module for Kaitai field ranges. `Document` adds undo and overlays but includes editor state and automatic overlay persistence.
+- The CLI launches a GUI or TUI session with optional files and an offset. The GUI provides Python buffer snapshots and Inspector plugins that read selection bytes from stdin and return one text value. There are no headless CLI subcommands or public service endpoints.
+
 ### Core Design Goals
 1. **Zero-Stall Multi-GB File Handling:** Files $\ge 4\text{ MiB}$ are memory-mapped read-only via `memmap2::Mmap` and edited non-destructively in memory using a Piece Table (`ByteBuffer`), avoiding loading or cloning huge buffers into RAM.
 2. **60+ FPS Virtualized Viewport & 0% Idle CPU:** Only visible rows in the scroll viewport are projected ($O(1)$ uncompressed row math; $O(\log R)$ binary search over `CollapsedRun`s when repeated-row compression is enabled) and rendered in a single `egui::Painter` pass. The GUI is strictly reactive and sleeps at 0% CPU when no background worker is active.
@@ -36,6 +41,7 @@ rexeditor/
     │       ├── inspector.rs     # Endianness-aware decoder & encoder (u8..i64, f32, f64, ULEB128, SLEB128, Unix timestamps, UTF-8, UTF-16LE, hex, binary)
     │       ├── search.rs        # Background streaming search worker: SIMD exact (memchr::memmem), full-byte & nibble wildcards (DE ?? 4?), regex with 64 KiB chunk overlap, typed integers (u16/u32/u64 LE/BE), itext, utf16le, dec, bin
     │       ├── entropy.rs       # Background 256-bucket Shannon entropy & byte frequency histogram worker with min/max/peak_offset & bucket<->offset mapping
+    │       ├── protocol/        # Optional protocol feature with KSY reader, expression evaluation, detection and bundled schemas
     │       ├── plugins.rs       # External script/executable inspector plugin discovery & timeout-bounded runner (.exe/.bat/.cmd/.ps1/.py on Windows; chmod +x on Unix)
     │       └── python.rs        # Persistent Python 3 analysis REPL bridge with background warm-up, stdin interrupt thread, multi-document snapshots, and live UpdateSelection sync
     │
@@ -48,8 +54,9 @@ rexeditor/
             ├── tui/mod.rs       # [tui] TUI state, key/mouse handling, prompts, search polling
             ├── tui/clipboard.rs # [tui] copy: clipboard tools (clip.exe/pbcopy/wl-copy/xclip/xsel) → arboard (gui builds) → always OSC 52
             ├── tui/view.rs      # [tui] Layout (auto bytes-per-row), hex view, inspector, field list, help popup
-            ├── app.rs           # RexEditorApp: multi-tab workspace, global shortcuts, top menus (File/Edit/View/Help), Search dock, Python console dock, Split/Diff panes, Jump/Notice/Help modals
+            ├── app.rs           # RexEditorApp: multi-tab workspace, global shortcuts, top menus (File/Edit/View/Protocol/Help), Search dock, Python console dock, Split/Diff panes, Jump/Notice/Help modals
             ├── hex_viewport.rs  # Virtualized single-pass painter Hex + ASCII viewport, responsive split-pane scaling, mode badge button, context menu
+            ├── protocol.rs      # Per-tab Protocol menu, schema loading and background parse results
             ├── sidebar.rs       # Right sidebar (bounded width): Data Inspector (with copy/inline-edit & truncation), Overlay Field Editor, Entropy & Histogram dock
             └── theme.rs         # Zero-allocation 256-entry hex lookup tables, color conversion, and workstation dark theme (scroll animation disabled)
 ```
@@ -57,6 +64,17 @@ rexeditor/
 ---
 
 ## 3. Completed Milestones & History
+
+### Windows and Linux builds
+
+- `.github/workflows/build.yml` builds the default GUI and TUI release and runs the workspace tests on native Windows and Linux runners for pushes and pull requests. Use stable Rust and the checked-in lockfile. See the README for native prerequisites.
+- Before opening the pull request, both x64 release builds linked successfully (native Linux and Windows via LLVM-MinGW). All 138 Linux tests passed, and the Windows MSVC target passed `cargo check --workspace --all-targets`.
+- Windows returns verbatim paths from `std::fs::canonicalize`. The built-in file picker appends forward slashes, so `paths::expand_path` converts them to backslashes for verbatim paths before filesystem access. The Save As test exercises a canonicalized folder.
+
+### Kaitai Struct protocol highlighting (GUI)
+- GIF89a has a dedicated signature and schema for packed flags, variable palettes, frame descriptors, extensions and image sub-blocks. The reader resolves enum labels and checks numeric `valid.any-of` lists. Fields sharing a final byte share a span index for tinting. The two-frame GIF in `crates/rex-core/tests/fixtures/` exercises the parser and GUI.
+- The GUI enables the optional `rex-core/protocol` feature. `kaitai-ksy` and `kaitai-expr` parse self-contained KSY and expressions. The bounded reader walks the piece table and emits sorted leaf ranges. See README for supported layouts and limits.
+- `DocumentTab` owns `ProtocolState`. The Protocol menu toggles shading, overrides detection or loads a local schema. Workers read snapshots and results are checked against `ByteBuffer::revision()` after edits. Both split panes use the same hex and ASCII tint and tooltip rendering. These fields never enter `Document.fields` or the overlay JSON.
 
 ### ✅ Milestone 1 — Workspace Split, Piece-Table Engine (`rex-core`), and Virtualized GUI (`rex-gui`)
 - Created the two-crate workspace (`crates/rex-core` and `crates/rex-gui`).

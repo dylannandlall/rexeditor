@@ -2,8 +2,14 @@
 
 use std::path::PathBuf;
 
-/// Expands a leading `~` to the home directory; other paths are returned as-is.
+/// Expands a leading tilde and converts picker paths to filesystem paths.
 pub fn expand_path(input: &str) -> PathBuf {
+    // Windows canonicalize() returns verbatim paths. They require backslashes
+    // even for the separators appended by the built-in picker and completion.
+    #[cfg(windows)]
+    if input.starts_with(r"\\?\") && input.contains('/') {
+        return PathBuf::from(input.replace('/', r"\"));
+    }
     if let Some(rest) = input.strip_prefix('~')
         && (rest.is_empty() || rest.starts_with('/'))
         && let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))

@@ -15,7 +15,7 @@ path = "src/main.rs"
 # (e.g. server installs), build only the terminal UI:
 #   cargo build --release -p rex-gui --no-default-features --features tui
 default = ["gui", "tui"]
-gui = ["dep:eframe", "dep:egui", "dep:egui_tiles", "dep:rfd", "dep:arboard"]
+gui = ["rex-core/protocol", "dep:eframe", "dep:egui", "dep:egui_tiles", "dep:rfd", "dep:arboard"]
 tui = ["dep:ratatui", "dep:crossterm"]
 
 [dependencies]
